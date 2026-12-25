@@ -9,7 +9,7 @@ export const isBlack = (m: number) => [1, 3, 6, 8, 10].includes(m % 12);
 export const noteName = (m: number) => NOTE_NAMES[m % 12] + (Math.floor(m / 12) - 1);
 export const freq = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
 
-export type SongNote = { midi: number; dur: number };
+export type SongNote = { midi: number; dur: number; start?: number };
 export const parseNotes = (s: string): SongNote[] =>
   s.trim().split(/\s+/).map((tok) => {
     const [m, d] = tok.split(':');
