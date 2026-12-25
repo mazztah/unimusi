@@ -6,6 +6,263 @@ import {
   Music4, AudioLines, Target, Waves, Wind, BookOpen, Leaf, Timer, Hand,
 } from 'lucide-react';
 
+/* ============================== Audio-Fix: ein globaler AudioContext ==============================
+   Behebt „kein Ton / Saxophon etc. spielt nicht“: Der Browser sperrt Audio, bis eine
+   echte Nutzer-Geste den Context entsperrt (Autoplay-Policy, iOS 'interrupted').
+   Diese Schicht garantiert: genau EIN AudioContext für alle 13 Instrumente, Resume
+   bei jeder Interaktion + Tab-/Vollbild-Wechsel, Master-Gain + Limiter vor der
+   destination (kein Kratzen/Übersteuern), Schutz vor doppelten start()-Aufrufen und
+   vor Exceptions durch 0-Werte in Exponential-Rampen (Knacksen/UI-Einfrieren),
+   Stimmen-Zählung mit Polyphonie-Deckel und eine sichtbare Diagnose-Zeile. */
+const AudioFixOriginalAC: typeof AudioContext | undefined =
+  typeof window !== 'undefined'
+    ? (window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+    : undefined;
+const audioFix = {
+  ctx: null as AudioContext | null,
+  master: null as GainNode | null,
+  volume: 0.9,
+  voices: new Set<AudioScheduledSourceNode>(),
+  last: '—',
+  error: '',
+  listeners: new Set<() => void>(),
+};
+const audioFixNotify = () => audioFix.listeners.forEach((f) => { try { f(); } catch { /* noop */ } });
+let audioFixBypass = false;
+
+function audioFixChain(ctx: AudioContext): GainNode {
+  if (audioFix.master && audioFix.ctx === ctx) return audioFix.master;
+  const gain = ctx.createGain();
+  gain.gain.value = audioFix.volume;
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -12;
+  limiter.knee.value = 18;
+  limiter.ratio.value = 12;
+  limiter.attack.value = 0.003;
+  limiter.release.value = 0.18;
+  audioFixBypass = true;
+  try { gain.connect(limiter); limiter.connect(ctx.destination); } finally { audioFixBypass = false; }
+  audioFix.master = gain;
+  return gain;
+}
+
+function audioFixResume(create: boolean): AudioContext | null {
+  try {
+    if (!audioFix.ctx && create && AudioFixOriginalAC) {
+      audioFix.ctx = new AudioFixOriginalAC();
+      audioFix.ctx.addEventListener?.('statechange', audioFixNotify);
+    }
+    const ctx = audioFix.ctx;
+    if (!ctx) return null;
+    audioFixChain(ctx);
+    if (ctx.state !== 'running') {
+      /* iOS/Android-Entsperrung: stummer Puffer innerhalb der Geste + resume() */
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+        src.connect(audioFixChain(ctx));
+        src.start();
+      } catch { /* noop */ }
+      void ctx.resume()
+        .then(() => { audioFix.error = ''; audioFixNotify(); })
+        .catch((e: unknown) => {
+          audioFix.error = e instanceof Error ? e.message : 'Audio gesperrt';
+          audioFixNotify();
+        });
+    }
+    audioFixNotify();
+    return ctx;
+  } catch (e) {
+    audioFix.error = e instanceof Error ? e.message : 'Audio-Fehler';
+    audioFixNotify();
+    return null;
+  }
+}
+
+function audioFixPanic() {
+  audioFix.voices.forEach((v) => { try { v.stop(); } catch { /* noop */ } });
+  audioFix.voices.clear();
+  audioFixNotify();
+}
+
+function audioFixTestTone() {
+  const ctx = audioFixResume(true);
+  if (!ctx) return;
+  try {
+    const t = ctx.currentTime;
+    const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 440;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.28, t + 0.03);
+    g.gain.setValueAtTime(0.28, t + 0.45);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.75);
+    osc.connect(g); g.connect(audioFixChain(ctx));
+    osc.start(t); osc.stop(t + 0.8);
+    audioFix.last = 'A4 · 440 Hz (Testton)';
+    audioFixNotify();
+  } catch (e) {
+    audioFix.error = e instanceof Error ? e.message : 'Testton-Fehler';
+    audioFixNotify();
+  }
+}
+
+(function installAudioFix() {
+  if (typeof window === 'undefined' || !AudioFixOriginalAC) return;
+  const w = window as unknown as Record<string, unknown>;
+  if (w.__audioFixInstalled) return;
+  w.__audioFixInstalled = true;
+
+  /* 1) Singleton: jeder new AudioContext() liefert denselben globalen Context */
+  function PatchedAudioContext(this: unknown, ...args: unknown[]) {
+    if (audioFix.ctx && audioFix.ctx.state !== 'closed') return audioFix.ctx;
+    const ctx = new (AudioFixOriginalAC as new (...a: unknown[]) => AudioContext)(...args);
+    audioFix.ctx = ctx;
+    ctx.addEventListener?.('statechange', audioFixNotify);
+    return ctx;
+  }
+  PatchedAudioContext.prototype = AudioFixOriginalAC.prototype;
+  w.AudioContext = PatchedAudioContext;
+  w.webkitAudioContext = PatchedAudioContext;
+
+  /* 2) Alles, was direkt an die destination geht, läuft über Master-Gain + Limiter.
+        OfflineAudioContext (WAV-Export) bleibt unverändert. */
+  const origConnect = AudioNode.prototype.connect;
+  (AudioNode.prototype as unknown as Record<string, unknown>).connect = function (
+    this: AudioNode, dest: AudioNode, ...rest: unknown[]
+  ) {
+    try {
+      const ctx = this.context;
+      if (!audioFixBypass && dest && ctx instanceof AudioFixOriginalAC && dest === ctx.destination) {
+        return (origConnect as (...a: unknown[]) => unknown).call(this, audioFixChain(ctx), ...rest);
+      }
+    } catch { /* Original-Verbindung versuchen */ }
+    return (origConnect as (...a: unknown[]) => unknown).call(this, dest, ...rest);
+  };
+
+  /* 3) Stimmen-Tracking, Doppel-start-Schutz, Polyphonie-Deckel, Fehler fangen */
+  const started = new WeakSet<object>();
+  const noteNames = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  const patchSource = (proto: Record<string, unknown> | undefined) => {
+    if (!proto || proto.__audioFix) return;
+    proto.__audioFix = true;
+    const origStart = proto.start as (...a: unknown[]) => unknown;
+    const origStop = proto.stop as (...a: unknown[]) => unknown;
+    proto.start = function (this: AudioScheduledSourceNode & { frequency?: AudioParam }, when = 0, ...rest: unknown[]) {
+      if (started.has(this)) return; /* schnelles Tippen: kein doppelter Oszillator, kein Throw */
+      started.add(this);
+      try {
+        if (this.context instanceof AudioFixOriginalAC) {
+          audioFix.voices.add(this);
+          const f = this.frequency?.value ?? 0;
+          if (f >= 28 && f <= 6000) {
+            const midi = Math.round(69 + 12 * Math.log2(f / 440));
+            audioFix.last = `${noteNames[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1} · ${Math.round(f)} Hz`;
+          }
+          this.addEventListener?.('ended', () => { audioFix.voices.delete(this); });
+          if (audioFix.voices.size > 150) {
+            let n = 0;
+            for (const v of [...audioFix.voices]) {
+              if (n++ >= 30) break;
+              try { v.stop(); } catch { /* noop */ }
+              audioFix.voices.delete(v);
+            }
+          }
+        }
+      } catch { /* Tracking darf nie den Ton verhindern */ }
+      try { return origStart.call(this, when, ...rest); }
+      catch { audioFix.voices.delete(this); return undefined; }
+    };
+    proto.stop = function (this: AudioScheduledSourceNode, when?: number) {
+      try { return origStop.call(this, when); } catch { return undefined; }
+    };
+  };
+  patchSource(typeof OscillatorNode !== 'undefined' ? OscillatorNode.prototype as unknown as Record<string, unknown> : undefined);
+  patchSource(typeof AudioBufferSourceNode !== 'undefined' ? AudioBufferSourceNode.prototype as unknown as Record<string, unknown> : undefined);
+  patchSource(typeof ConstantSourceNode !== 'undefined' ? ConstantSourceNode.prototype as unknown as Record<string, unknown> : undefined);
+
+  /* 4) Rampen absichern: Exponential-Rampen auf 0/NaN werfen sonst Exceptions
+        mitten im Note-On (Ton bleibt aus, UI hängt) und erzeugen Knacksen. */
+  const clampVal = (v: number, min: number) => (Number.isFinite(v) ? Math.max(min, v) : min);
+  const clampTime = (t: number) => (Number.isFinite(t) ? Math.max(0, t) : 0);
+  const paramProto = AudioParam.prototype as unknown as Record<string, (...a: number[]) => AudioParam>;
+  const origExp = paramProto.exponentialRampToValueAtTime;
+  paramProto.exponentialRampToValueAtTime = function (this: AudioParam, v: number, t: number) {
+    try { return origExp.call(this, clampVal(v, 0.0001), clampTime(t)); } catch { return this; }
+  };
+  const origLin = paramProto.linearRampToValueAtTime;
+  paramProto.linearRampToValueAtTime = function (this: AudioParam, v: number, t: number) {
+    try { return origLin.call(this, Number.isFinite(v) ? v : 0, clampTime(t)); } catch { return this; }
+  };
+  const origSet = paramProto.setValueAtTime;
+  paramProto.setValueAtTime = function (this: AudioParam, v: number, t: number) {
+    try { return origSet.call(this, Number.isFinite(v) ? v : 0, clampTime(t)); } catch { return this; }
+  };
+  const origTarget = paramProto.setTargetAtTime;
+  paramProto.setTargetAtTime = function (this: AudioParam, v: number, t: number, tc: number) {
+    try { return origTarget.call(this, Number.isFinite(v) ? v : 0, clampTime(t), clampVal(tc, 0.001)); }
+    catch { return this; }
+  };
+
+  /* 5) Bei jeder ersten/jeden Interaktion erstellen + entsperren (Capture, vor den
+        Instrument-Handlern), außerdem nach Tab-/Vollbild-Wechsel und Fokus. */
+  const wake = () => { audioFixResume(true); };
+  (['pointerdown', 'touchstart', 'mousedown', 'keydown', 'click'] as const).forEach((ev) =>
+    window.addEventListener(ev, wake, { capture: true, passive: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') audioFixResume(false);
+  });
+  document.addEventListener('fullscreenchange', () => audioFixResume(false));
+  window.addEventListener('focus', () => audioFixResume(false));
+  window.addEventListener('pageshow', () => audioFixResume(false));
+})();
+
+function AudioFixBar() {
+  const [, force] = useState(0);
+  useEffect(() => {
+    const f = () => force((x) => x + 1);
+    audioFix.listeners.add(f);
+    const iv = window.setInterval(f, 700);
+    return () => { audioFix.listeners.delete(f); window.clearInterval(iv); };
+  }, []);
+  const ctx = audioFix.ctx;
+  const running = ctx?.state === 'running';
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 w-full basis-full" role="group" aria-label="Ton und Audio-Diagnose">
+      {!running && (
+        <button onClick={() => audioFixResume(true)}
+          className="px-4 py-2.5 rounded-xl bg-[var(--amber)] text-black font-black text-sm sm:text-base active:scale-95 transition">
+          🔊 Ton aktivieren
+        </button>
+      )}
+      <span className="mono text-[11px] sm:text-xs bg-black/50 border border-[var(--line)] rounded-lg px-2.5 py-2 [overflow-wrap:anywhere]">
+        {running ? '🟢 Ton an' : '🔴 Ton aus'} · {ctx ? `${ctx.state} · ${ctx.sampleRate} Hz` : 'AudioContext noch nicht erstellt'}
+        {' '}· Stimmen {audioFix.voices.size} · Letzter Ton {audioFix.last}
+        {audioFix.error ? ` · Fehler: ${audioFix.error}` : ''}
+      </span>
+      <label className="flex items-center gap-1.5 text-xs font-bold text-[var(--muted)]">
+        Lautstärke
+        <input type="range" min={0} max={100} value={Math.round(audioFix.volume * 100)}
+          aria-label="Master-Lautstärke"
+          onChange={(e) => {
+            audioFix.volume = Number(e.target.value) / 100;
+            if (audioFix.ctx && audioFix.master) {
+              audioFix.master.gain.setTargetAtTime(audioFix.volume, audioFix.ctx.currentTime, 0.03);
+            }
+            force((x) => x + 1);
+          }} className="w-24 sm:w-32" />
+      </label>
+      <button onClick={audioFixTestTone}
+        className="px-3 py-2 rounded-xl border border-[var(--line)] bg-[var(--panel2)] font-bold text-xs sm:text-sm active:scale-95 transition">
+        ♪ Testton
+      </button>
+      <button onClick={audioFixPanic} aria-label="Alle Töne stoppen"
+        className="px-3 py-2 rounded-xl border border-[var(--line)] bg-[var(--panel2)] font-bold text-xs sm:text-sm active:scale-95 transition">
+        ■ Alle Töne stoppen
+      </button>
+    </div>
+  );
+}
+
 /* ============================== Geräte-Modus: Handy / PC / Smart-TV ============================== */
 
 type DeviceMode = 'handy' | 'pc' | 'tv';
@@ -83,6 +340,17 @@ function DeviceLayer(props: {
       } catch { /* Wahl gilt trotzdem für diese Sitzung */ }
     })();
   };
+
+  /* Instrumentwechsel: gehaltene Töne des alten Instruments sauber stoppen
+     (kein Dauerbrummen/Überlappen), Audio bleibt entsperrt. */
+  const prevViewRef = useRef(props.view);
+  useEffect(() => {
+    if (prevViewRef.current !== props.view) {
+      prevViewRef.current = props.view;
+      audioFixPanic();
+      audioFixResume(false);
+    }
+  }, [props.view]);
 
   /* Modus ans Dokument geben (CSS skaliert Handy/PC/TV), Auto bei Resize/Drehen neu erkennen */
   useEffect(() => {
@@ -292,6 +560,7 @@ function DeviceLayer(props: {
           ? Tasten
         </button>
       </div>
+      <AudioFixBar />
 
       {mode === 'handy' && portrait && !hintOff && (props.view === 'piano' || props.view === 'guitar' || props.view === 'bass') && (
         <div className="fixed left-2 right-2 bottom-[calc(76px+env(safe-area-inset-bottom))] z-40 flex items-center gap-2 rounded-xl border border-[var(--amber)] bg-black/90 px-3 py-2 text-sm font-semibold" role="status">
@@ -1358,6 +1627,205 @@ function Knob({ label, value, min, max, unit, onChange, color = '#ff7a1a' }: {
   );
 }
 
+/* ============================== HEAVY BASS: 24 Buttons, Klirrfaktor & Kammerflimmern ============================== */
+
+type HeavyBassDef = { type: string; color: string; pattern: string; semi: number; decay: number; cutoff: number };
+const HEAVY_BASS: HeavyBassDef[] = [
+  { type: 'Sub', color: '#4361ee', pattern: 'x.......x.......', semi: 0, decay: 1.5, cutoff: 220 },
+  { type: '808', color: '#7209b7', pattern: 'x.....x...x.....', semi: 0, decay: 1.9, cutoff: 320 },
+  { type: 'Reese', color: '#b5179e', pattern: 'x..x..x.x..x..x.', semi: 0, decay: 0.85, cutoff: 620 },
+  { type: 'Wobble', color: '#06d6a0', pattern: 'x.x.x.x.x.x.x.x.', semi: 0, decay: 0.5, cutoff: 900 },
+  { type: 'Growl', color: '#8ac926', pattern: 'x...x..xx...x...', semi: 3, decay: 0.8, cutoff: 1100 },
+  { type: 'Distortion', color: '#e8321e', pattern: 'x.x...x.x.x...x.', semi: 0, decay: 0.7, cutoff: 1600 },
+  { type: 'FM', color: '#118ab2', pattern: 'x..x....x..x..x.', semi: 7, decay: 0.65, cutoff: 1400 },
+  { type: 'Acid', color: '#ffd60a', pattern: 'xxxxxxxxxxxxxxxx', semi: 12, decay: 0.32, cutoff: 2400 },
+  { type: 'Dubstep', color: '#f72585', pattern: 'x.....x.x.......', semi: 0, decay: 1.0, cutoff: 1000 },
+  { type: 'Hardstyle Kick-Bass', color: '#ff7a1a', pattern: 'x...x...x...x...', semi: 0, decay: 0.55, cutoff: 1300 },
+  { type: 'Gabber', color: '#d90429', pattern: 'x...x...x...x.xx', semi: -2, decay: 0.45, cutoff: 1800 },
+  { type: 'Industrial', color: '#9aa3ad', pattern: 'x..x.x..x..x.x..', semi: 6, decay: 0.6, cutoff: 2100 },
+  { type: 'Neuro', color: '#2ec4b6', pattern: 'x..xx..x.x..xx..', semi: 1, decay: 0.55, cutoff: 1250 },
+  { type: 'Deep', color: '#3a0ca3', pattern: 'x...............', semi: -5, decay: 2.4, cutoff: 180 },
+  { type: 'Punch', color: '#fb8500', pattern: 'x..x....x..x....', semi: 0, decay: 0.38, cutoff: 950 },
+  { type: 'Rumble', color: '#6a4c93', pattern: 'x.......x...x...', semi: -7, decay: 2.0, cutoff: 160 },
+  { type: 'Laser', color: '#4cc9f0', pattern: '....x.......x...', semi: 19, decay: 0.5, cutoff: 2800 },
+  { type: 'Siren', color: '#ff4d6d', pattern: 'x.......x.......', semi: 12, decay: 1.3, cutoff: 1900 },
+  { type: 'Heartbeat', color: '#ef476f', pattern: 'x..x....x..x....', semi: 0, decay: 0.5, cutoff: 300 },
+  { type: 'Kammer', color: '#e63946', pattern: 'x.x..x...xx..x..', semi: 0, decay: 0.7, cutoff: 800 },
+  { type: 'Flimmer', color: '#ffb020', pattern: 'x.xxx.x.x.xxx.x.', semi: 5, decay: 0.45, cutoff: 1500 },
+  { type: 'Klirr', color: '#ffbe0b', pattern: 'x.x.x...x.x.x...', semi: 0, decay: 0.6, cutoff: 2600 },
+  { type: 'Monster', color: '#386641', pattern: 'x.....x...x..x..', semi: -12, decay: 1.4, cutoff: 520 },
+  { type: 'Erdbeben', color: '#7f5539', pattern: 'x...............', semi: -12, decay: 3.0, cutoff: 130 },
+];
+const HB_ROOTS = [
+  { label: 'E1', midi: 28 }, { label: 'F1', midi: 29 }, { label: 'F#1', midi: 30 },
+  { label: 'G1', midi: 31 }, { label: 'A1', midi: 33 }, { label: 'C2', midi: 36 },
+];
+type HbOpts = { klirr: number; flimmer: number; vol: number; sub: number; root: number; bpm: number };
+type HbTrack = { steps: boolean[]; muted: boolean };
+
+function playHeavyBass(ctx: BaseAudioContext, dest: AudioNode, idx: number, time: number, o: HbOpts, vel = 1) {
+  const def = HEAVY_BASS[idx];
+  if (!def) return;
+  const fl = Math.min(100, Math.max(0, o.flimmer)) / 100;
+  const thd = Math.min(100, Math.max(0, o.klirr));
+  /* Kammerflimmern: unregelmäßiges Timing / Lautstärke / Filter pro Schlag */
+  const jitter = fl > 0 ? (Math.random() * 2 - 1) * fl * 0.05 : 0;
+  const t = Math.max(ctx.currentTime, time + jitter);
+  const flGain = 1 + (Math.random() * 2 - 1) * fl * 0.45;
+  const flCut = 1 + (Math.random() * 2 - 1) * fl * 0.8;
+  const f0 = freq(o.root + def.semi);
+  const dur = def.decay;
+  const out = ctx.createGain();
+  out.gain.value = Math.max(0.02, vel) * (o.vol / 100) * 0.95 * flGain;
+  out.connect(dest);
+  /* Klirrfaktor: Waveshaper-Sättigung, THD 0,1 % = fast sauber, 80 % = kaputt */
+  const driveAmt = Math.sqrt(thd / 100) * 62 + (def.type === 'Distortion' ? 26 : def.type === 'Klirr' ? 34 : 0);
+  const pre = ctx.createGain(); pre.gain.value = 1 + driveAmt / 26;
+  const shaper = ctx.createWaveShaper(); shaper.curve = driveCurve(driveAmt); shaper.oversample = '2x';
+  const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.Q.value = def.type === 'Acid' ? 14 : 1.1;
+  const cutBase = Math.max(70, def.cutoff * flCut * (1 + thd / 160));
+  if (def.type === 'Acid') {
+    filter.frequency.setValueAtTime(cutBase * 2.6, t);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(90, cutBase * 0.35), t + 0.24);
+  } else filter.frequency.setValueAtTime(cutBase, t);
+  const body = ctx.createGain(); body.gain.value = 0.9;
+  pre.connect(shaper); shaper.connect(filter); filter.connect(body); body.connect(out);
+  /* Wobble/Dubstep/Neuro: tempo-synchrone Filter-LFO (1/8) */
+  if (def.type === 'Wobble' || def.type === 'Dubstep' || def.type === 'Neuro' || def.type === 'Reese') {
+    const lfo = ctx.createOscillator(); lfo.type = 'sine';
+    lfo.frequency.value = (o.bpm / 60) * (def.type === 'Dubstep' ? 1 : 2);
+    const lg = ctx.createGain(); lg.gain.value = cutBase * 0.75;
+    lfo.connect(lg); lg.connect(filter.frequency); lfo.start(t); lfo.stop(t + dur + 0.1);
+  }
+  /* Kammerflimmern-LFOs: zwei zufällige Raten auf Gain + Filter = Herzflimmern-Pulsieren */
+  if (fl > 0.02) {
+    [2.5 + Math.random() * 6, 5 + Math.random() * 9].forEach((rate, i) => {
+      const lfo = ctx.createOscillator(); lfo.type = i ? 'triangle' : 'sine'; lfo.frequency.value = rate;
+      const lg = ctx.createGain(); lg.gain.value = fl * (i ? cutBase * 0.55 : 0.34);
+      lfo.connect(lg); lg.connect(i ? filter.frequency : out.gain);
+      lfo.start(t); lfo.stop(t + dur + 0.1);
+    });
+  }
+  const env = (peak: number, d: number, at = 0) => {
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t + at);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.001, peak), t + at + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + at + Math.max(0.09, d));
+    return g;
+  };
+  const osc = (type: OscillatorType, f: number, peak: number, d: number, destNode: AudioNode, at = 0, detune = 0) => {
+    const os = ctx.createOscillator(); os.type = type; os.detune.value = detune;
+    const kickLike = def.type === '808' || def.type === 'Hardstyle Kick-Bass' || def.type === 'Gabber' || def.type === 'Punch';
+    if (def.type === 'Laser') {
+      os.frequency.setValueAtTime(f * 3.2, t + at);
+      os.frequency.exponentialRampToValueAtTime(Math.max(28, f * 0.5), t + at + d);
+    } else if (kickLike) {
+      os.frequency.setValueAtTime(f * 2.4, t + at);
+      os.frequency.exponentialRampToValueAtTime(Math.max(26, f), t + at + Math.min(0.32, d * 0.55));
+    } else if (def.type === 'Siren') {
+      os.frequency.setValueAtTime(f, t + at);
+      os.frequency.linearRampToValueAtTime(f * 1.5, t + at + d * 0.45);
+      os.frequency.linearRampToValueAtTime(f * 0.94, t + at + d);
+    } else os.frequency.value = f;
+    const g = env(peak, d, at);
+    os.connect(g); g.connect(destNode); os.start(t + at); os.stop(t + at + d + 0.12);
+    return os;
+  };
+  /* Sinus-Sub (direkt, mit Sub-Boost) + harmonischer Körper durch den Klirr-Shaper */
+  const subGain = 0.85 * (0.35 + (o.sub / 100) * 1.25);
+  osc('sine', f0, subGain, dur, out);
+  osc('sine', f0 / 2, subGain * (def.type === 'Monster' || def.type === 'Erdbeben' || def.type === 'Rumble' ? 0.8 : 0.22), dur, out);
+  const sawAmt = def.type === 'Sub' || def.type === 'Deep' ? 0.14 : 0.5;
+  osc('sawtooth', f0, sawAmt, dur * 0.92, pre);
+  if (def.type === 'Reese' || def.type === 'Neuro' || def.type === 'Monster') {
+    osc('sawtooth', f0, 0.42, dur * 0.92, pre, 0, -14);
+    osc('sawtooth', f0, 0.42, dur * 0.92, pre, 0, 14);
+  }
+  osc('square', f0 * 2, 0.16 + thd / 420, dur * 0.6, pre);
+  osc('triangle', f0 * 3, 0.05 + thd / 650, dur * 0.42, pre);
+  if (def.type === 'Klirr' || def.type === 'Industrial') osc('square', f0 * 3.01, 0.22, dur * 0.5, pre, 0, 7);
+  /* FM / Acid / Laser: Modulator auf die Trägerfrequenz */
+  if (def.type === 'FM' || def.type === 'Acid' || def.type === 'Laser' || def.type === 'Growl') {
+    const carrier = osc('sine', f0 * 2, 0.34, dur * 0.8, pre);
+    const mod = ctx.createOscillator(); mod.type = 'sine';
+    mod.frequency.value = f0 * (def.type === 'Growl' ? 0.5 : 2.99);
+    const mg = ctx.createGain();
+    mg.gain.setValueAtTime(f0 * (def.type === 'Growl' ? 2.2 : 5.5), t);
+    mg.gain.exponentialRampToValueAtTime(1, t + dur * 0.7);
+    mod.connect(mg); mg.connect(carrier.frequency); mod.start(t); mod.stop(t + dur + 0.1);
+  }
+  if (def.type === 'Growl' || def.type === 'Kammer' || def.type === 'Flimmer') {
+    const am = ctx.createOscillator(); am.type = 'sine';
+    am.frequency.value = def.type === 'Growl' ? 29 : 6 + Math.random() * 11;
+    const ag = ctx.createGain(); ag.gain.value = def.type === 'Growl' ? 0.36 : 0.3;
+    am.connect(ag); ag.connect(body.gain); am.start(t); am.stop(t + dur + 0.1);
+  }
+  /* Heartbeat / Kammer: zweiter, unregelmäßiger Nachschlag */
+  if (def.type === 'Heartbeat') {
+    osc('sine', f0, subGain * 0.72, 0.34, out, 0.27);
+    osc('sawtooth', f0, 0.2, 0.3, pre, 0.27);
+  }
+  if (def.type === 'Kammer') {
+    [0.16 + Math.random() * 0.14, 0.38 + Math.random() * 0.3].forEach((at) => {
+      osc('sine', f0 * (0.94 + Math.random() * 0.14), subGain * (0.35 + Math.random() * 0.4), 0.3, out, at);
+    });
+  }
+  /* Kick-Klick / Rumble / Industrial-Noise */
+  const noisy = def.type === 'Hardstyle Kick-Bass' || def.type === 'Gabber' || def.type === 'Punch'
+    || def.type === 'Rumble' || def.type === 'Erdbeben' || def.type === 'Industrial';
+  if (noisy) {
+    const src = ctx.createBufferSource(); src.buffer = noiseBuffer(ctx); src.loop = true;
+    const nf = ctx.createBiquadFilter();
+    nf.type = def.type === 'Rumble' || def.type === 'Erdbeben' ? 'lowpass' : 'bandpass';
+    nf.frequency.value = def.type === 'Industrial' ? 2600 : def.type === 'Rumble' || def.type === 'Erdbeben' ? 110 : 1900;
+    nf.Q.value = 0.8;
+    const nd = def.type === 'Rumble' || def.type === 'Erdbeben' ? dur : 0.07;
+    const ng = env(def.type === 'Industrial' ? 0.4 : 0.34, nd);
+    src.connect(nf); nf.connect(ng); ng.connect(out);
+    src.start(t); src.stop(t + nd + 0.08);
+  }
+}
+
+/* Live-Messbalken: Klirrfaktor (THD) + unregelmäßiger Puls – eigener kleiner Takt, kein App-Rerender */
+function HbLiveMeter({ klirr, flimmer, bpm }: { klirr: number; flimmer: number; bpm: number }) {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const iv = window.setInterval(() => setTick((x) => x + 1), 170);
+    return () => window.clearInterval(iv);
+  }, []);
+  const wob = Math.sin(tick * 2.7) * 0.5 + Math.sin(tick * 7.3) * 0.5;
+  const meter = Math.min(100, Math.max(0, klirr * (0.82 + wob * 0.28) + flimmer * 0.06 * Math.abs(wob)));
+  const spread = Math.round(flimmer * 0.3);
+  const pulse = Math.round(bpm + wob * spread);
+  const ecg = Array.from({ length: 25 }, (_, i) => {
+    const ph = (i + tick * 2) % 8;
+    const y = ph === 3 ? 3 : ph === 4 ? 21 : ph === 5 ? 9 : 13 + Math.sin(i * 1.7 + tick) * (flimmer / 28);
+    return `${i * 8},${Math.max(1, Math.min(23, y))}`;
+  }).join(' ');
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+      <span className="flex items-center gap-2 flex-1 min-w-[190px]">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--muted)] whitespace-nowrap">Klirr-Messung</span>
+        <span className="h-3 flex-1 rounded-full bg-black/70 border border-[var(--line)] overflow-hidden" role="meter"
+          aria-label="Klirrfaktor live" aria-valuenow={Math.round(meter)} aria-valuemin={0} aria-valuemax={100}>
+          <span className="block h-full rounded-full transition-[width] duration-150"
+            style={{ width: `${meter}%`, background: 'linear-gradient(90deg,#06d6a0,#ffd60a 45%,#ff7a1a 70%,#e8321e)' }} />
+        </span>
+        <b className="mono text-sm text-[var(--amber)] whitespace-nowrap">{meter.toFixed(meter < 10 ? 1 : 0)} % THD</b>
+      </span>
+      <span className="flex items-center gap-2">
+        <svg viewBox="0 0 192 24" className="w-28 h-6 shrink-0" aria-hidden>
+          <polyline points={ecg} fill="none" stroke={flimmer > 55 ? '#e8321e' : flimmer > 8 ? '#ffb020' : '#06d6a0'} strokeWidth="2" />
+        </svg>
+        <span className="mono text-sm whitespace-nowrap">
+          Puls <b className={flimmer > 55 ? 'text-[var(--red)]' : 'text-[var(--amber)]'}>{pulse} BPM</b>
+          {spread > 0 ? <span className="text-[var(--muted)]"> ({bpm}±{spread})</span> : <span className="text-[var(--muted)]"> stabil</span>}
+        </span>
+      </span>
+    </div>
+  );
+}
+
 /* ============================== Saxophon-Daten & Klang ============================== */
 
 const SAX_TYPES = [
@@ -1546,8 +2014,8 @@ function startSaxTone(ctx: BaseAudioContext, dest: AudioNode, soundingMidi: numb
   noiseSrc.connect(bp); bp.connect(ng); ng.connect(growlGain);
   noiseSrc.start(time);
 
-  const peak = Math.max(0.02, vel) * 0.42 * type.gain * mp.gain * (subtone ? 0.55 : 1);
-  const attack = tech === 'Staccato' ? 0.012 : subtone ? 0.14 : tech === 'Legato' ? 0.05 : 0.045;
+  const peak = Math.max(0.02, vel) * 0.58 * type.gain * mp.gain * (subtone ? 0.55 : 1);
+  const attack = tech === 'Staccato' ? 0.012 : subtone ? 0.14 : tech === 'Legato' ? 0.04 : 0.028;
   out.gain.setValueAtTime(0.0001, time);
   out.gain.exponentialRampToValueAtTime(peak, time + attack);
   out.gain.setTargetAtTime(peak * 0.92, time + attack, 0.4);
@@ -1581,7 +2049,7 @@ function startSaxTone(ctx: BaseAudioContext, dest: AudioNode, soundingMidi: numb
     },
     setLevel: (v) => {
       try {
-        out.gain.setTargetAtTime(Math.max(0.015, v) * 0.42 * type.gain * mp.gain * (subtone ? 0.55 : 1), ctx.currentTime, 0.05);
+        out.gain.setTargetAtTime(Math.max(0.015, v) * 0.58 * type.gain * mp.gain * (subtone ? 0.55 : 1), ctx.currentTime, 0.05);
         filter.frequency.setTargetAtTime(Math.min(9000, 650 + bright * (0.6 + v) * 2000), ctx.currentTime, 0.06);
       } catch { /* noop */ }
     },
@@ -10492,6 +10960,17 @@ export default function App() {
   const [metronome, setMetronome] = useState(false);
   const [swing, setSwing] = useState(0);
   const [currentStep, setCurrentStep] = useState(-1);
+  /* HEAVY BASS */
+  const [hbTracks, setHbTracks] = useState<Record<number, HbTrack>>({});
+  const [hbKlirr, setHbKlirr] = useState(10);
+  const [hbFlimmer, setHbFlimmer] = useState(18);
+  const [hbVol, setHbVol] = useState(85);
+  const [hbSub, setHbSub] = useState(70);
+  const [hbRoot, setHbRoot] = useState(29);
+  const [hbHold, setHbHold] = useState<{ idx: number; p: number } | null>(null);
+  const [hbFx, setHbFx] = useState<Record<number, number>>({});
+  const [hbMsg, setHbMsg] = useState('Kurz tippen = Bass hören · 2 Sekunden halten = in die Drum Machine übernehmen.');
+  const hbHoldRef = useRef<{ idx: number; timer: number | null; done: boolean }>({ idx: -1, timer: null, done: false });
   const [recording, setRecording] = useState(false);
   const [counting, setCounting] = useState(0);
   const [countIn, setCountIn] = useState(false);
@@ -10713,6 +11192,8 @@ export default function App() {
   const swingRef = useRef(swing); swingRef.current = swing;
   const metronomeRef = useRef(metronome); metronomeRef.current = metronome;
   const seqPlayingRef = useRef(false); seqPlayingRef.current = seqPlaying;
+  const hbRef = useRef<{ tracks: Record<number, HbTrack>; opts: HbOpts }>({ tracks: {}, opts: { klirr: 10, flimmer: 18, vol: 85, sub: 70, root: 29, bpm: 120 } });
+  hbRef.current = { tracks: hbTracks, opts: { klirr: hbKlirr, flimmer: hbFlimmer, vol: hbVol, sub: hbSub, root: hbRoot, bpm } };
   const viewRef = useRef(view); viewRef.current = view;
   const kitRef = useRef(kit); kitRef.current = kit;
   const mixerRef = useRef(mixer); mixerRef.current = mixer;
@@ -10883,7 +11364,9 @@ export default function App() {
       wet.gain.value = (cfg.reverb / 100) * (cfg.volume / 100) * 0.55;
       filter.frequency.value = 300 * Math.pow(60, cfg.filterHz / 100);
     }
-    /* Autoplay-Policy: bei jedem Aufruf entsperren, auch bei 'interrupted' (iOS) */
+    /* Autoplay-Policy: bei jedem Aufruf entsperren, auch bei 'interrupted' (iOS).
+       audioFixResume nutzt denselben globalen Context + Master-Limiter-Kette. */
+    audioFixResume(false);
     if (ctxRef.current.state !== 'running') void ctxRef.current.resume().catch(() => {});
     return ctxRef.current;
   }, []);
@@ -11363,6 +11846,13 @@ export default function App() {
               } else {
                 playDrumSound(c, masterRef.current!.input, track.sound, step % 4 === 0 ? 1 : 0.8, t, 'A');
               }
+            }
+          });
+          /* HEAVY-BASS-Spuren laufen im selben Drum-Machine-Loop (Tempo-Sync, Klirr + Flimmer live) */
+          Object.entries(hbRef.current.tracks).forEach(([k, tr]) => {
+            if (!tr.muted && tr.steps[step]) {
+              playHeavyBass(c, masterRef.current!.input, Number(k), t,
+                { ...hbRef.current.opts, bpm: stateRef.current.bpm }, step % 4 === 0 ? 1 : 0.85);
             }
           });
         }
@@ -14048,6 +14538,214 @@ export default function App() {
     </section>
   );
 
+  /* ---------- HEAVY BASS Panel ---------- */
+  const hbCount = Object.keys(hbTracks).length;
+  const hbPlay = (idx: number) => {
+    const ctx = ensureCtx();
+    playHeavyBass(ctx, masterRef.current!.input, idx, ctx.currentTime,
+      { klirr: hbKlirr, flimmer: hbFlimmer, vol: hbVol, sub: hbSub, root: hbRoot, bpm });
+    setHbFx((f) => ({ ...f, [idx]: (f[idx] ?? 0) + 1 }));
+    setLastNote(`BASS ${String(idx + 1).padStart(2, '0')} ${HEAVY_BASS[idx].type}`);
+  };
+  const hbToggleAdopt = (idx: number) => {
+    const def = HEAVY_BASS[idx];
+    if (hbTracks[idx]) {
+      setHbTracks((prev) => { const n = { ...prev }; delete n[idx]; return n; });
+      setHbMsg(`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} aus der Drum Machine entfernt.`);
+    } else {
+      setHbTracks((prev) => ({ ...prev, [idx]: { steps: def.pattern.split('').map((c) => c === 'x'), muted: false } }));
+      ensureCtx(); setSeqPlaying(true);
+      setHbMsg(`✓ BASS ${String(idx + 1).padStart(2, '0')} ${def.type} IN DRUM MACHINE – eigene Spur unten, Loop läuft (${Math.round(bpm)} BPM). Steps dort editierbar, M = stumm.`);
+    }
+    try { navigator.vibrate?.(90); } catch { /* kein Vibrationsmotor */ }
+  };
+  const hbHoldStart = (idx: number) => {
+    hbPlay(idx);
+    if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+    const started = performance.now();
+    hbHoldRef.current = { idx, timer: null, done: false };
+    setHbHold({ idx, p: 0 });
+    hbHoldRef.current.timer = window.setInterval(() => {
+      const p = Math.min(1, (performance.now() - started) / 2000);
+      setHbHold({ idx, p });
+      if (p >= 1 && !hbHoldRef.current.done) {
+        hbHoldRef.current.done = true;
+        if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+        hbHoldRef.current.timer = null;
+        hbToggleAdopt(idx);
+      }
+    }, 50);
+  };
+  const hbHoldEnd = (idx: number) => {
+    if (hbHoldRef.current.idx !== idx) return;
+    if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+    hbHoldRef.current = { idx: -1, timer: null, done: false };
+    setHbHold(null);
+  };
+  const hbGoTo = () => {
+    setView('drums'); ensureCtx();
+    window.setTimeout(() => document.getElementById('heavy-bass')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 90);
+  };
+  const heavyBassSection = (
+    <section id="heavy-bass" className={`${panel} mt-4 p-3 sm:p-4`} aria-label="Heavy Bass – 24 Bass-Buttons"
+      style={{ borderColor: '#7a2a08', background: 'linear-gradient(180deg,#1d0f08,#141014 55%,var(--panel))' }}>
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        <Zap size={20} className="text-[var(--orange)]" />
+        <h2 className="font-black text-lg sm:text-xl tracking-wide">🔥 HEAVY BASS</h2>
+        <span className="mono text-xs sm:text-sm font-bold rounded-full px-2.5 py-1 bg-[var(--red)] text-white" role="status">
+          {hbCount} von 24 IN DRUM MACHINE
+        </span>
+        <button className={`${btn} ml-auto ${seqPlaying ? 'bg-white text-black' : 'bg-[var(--red)] text-white'}`}
+          onClick={() => { ensureCtx(); setSeqPlaying(!seqPlaying); }}>
+          {seqPlaying ? <Square size={15} /> : <Play size={15} />} Drum-Machine-Loop {seqPlaying ? 'Stopp' : 'Play'} · {Math.round(bpm)} BPM
+        </button>
+      </div>
+      <p className="text-sm text-[var(--muted)] mb-3" role="status">{hbMsg}</p>
+
+      {/* Klirrfaktor + Kammerflimmern */}
+      <div className="grid md:grid-cols-2 gap-3 mb-3">
+        <div className="rounded-xl border border-[#5a3a08] bg-black/45 p-3">
+          <label className="flex items-baseline justify-between gap-2 font-bold">
+            <span>⚡ KLIRRFAKTOR</span>
+            <span className="mono text-[var(--amber)]">{hbKlirr.toFixed(hbKlirr < 10 ? 1 : 0)} % THD</span>
+          </label>
+          <input type="range" min={0} max={100} step={0.1} value={hbKlirr} className="w-full mt-1"
+            aria-label="Klirrfaktor in Prozent THD"
+            onChange={(e) => { ensureCtx(); setHbKlirr(parseFloat(e.target.value)); }} />
+          <div className="flex flex-wrap gap-1.5 mt-1" role="group" aria-label="Klirrfaktor-Presets">
+            {([['Sauber', 0.1], ['Warm', 3], ['Röhre', 10], ['Heavy', 35], ['Kaputt', 80]] as [string, number][]).map(([label, v]) => (
+              <button key={label} aria-pressed={hbKlirr === v} onClick={() => { ensureCtx(); setHbKlirr(v); }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition active:scale-95 ${hbKlirr === v
+                  ? 'bg-[var(--amber)] text-black' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {label} {String(v).replace('.', ',')} %
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-[var(--muted)] mt-1.5">Waveshaper-Verzerrung, Sättigung &amp; Obertöne – wirkt live auf alle 24 Buttons und Drum-Machine-Spuren.</p>
+        </div>
+        <div className="rounded-xl border border-[#5a1020] bg-black/45 p-3">
+          <label className="flex items-baseline justify-between gap-2 font-bold">
+            <span>🫀 KAMMERFLIMMERN</span>
+            <span className={`mono ${hbFlimmer > 55 ? 'text-[var(--red)]' : 'text-[var(--amber)]'}`}>{hbFlimmer} / 100</span>
+          </label>
+          <input type="range" min={0} max={100} step={1} value={hbFlimmer} className="w-full mt-1"
+            aria-label="Kammerflimmern Stärke"
+            onChange={(e) => { ensureCtx(); setHbFlimmer(parseInt(e.target.value, 10)); }} />
+          <div className="flex flex-wrap gap-1.5 mt-1" role="group" aria-label="Kammerflimmern-Presets">
+            {([['Ruhig', 0], ['Flimmern', 35], ['Kammerflimmern extrem', 90]] as [string, number][]).map(([label, v]) => (
+              <button key={label} aria-pressed={hbFlimmer === v} onClick={() => { ensureCtx(); setHbFlimmer(v); }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition active:scale-95 ${hbFlimmer === v
+                  ? 'bg-[var(--red)] text-white' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {label}
+              </button>
+            ))}
+            <button onClick={() => { ensureCtx(); setHbFlimmer(0); setHbMsg('⚡ Defibrillator-Reset: Puls wieder ruhig und stabil.'); try { navigator.vibrate?.([40, 40, 120]); } catch { /* noop */ } }}
+              className="px-2.5 py-1.5 rounded-md text-xs font-black bg-white text-black transition active:scale-95">
+              ⚡ Defibrillator-Reset
+            </button>
+          </div>
+          <p className="text-[11px] text-[var(--muted)] mt-1.5">Unregelmäßiges Pulsieren: zufällige Timing-, Lautstärke- &amp; Filter-Schwankungen. Spaß-Regler – kein medizinisches Gerät.</p>
+        </div>
+      </div>
+      <div className="rounded-xl border border-[var(--line)] bg-black/45 px-3 py-2 mb-3">
+        <HbLiveMeter klirr={hbKlirr} flimmer={hbFlimmer} bpm={Math.round(bpm)} />
+      </div>
+
+      {/* Master / Sub / Root / Tempo */}
+      <div className="flex flex-wrap items-end gap-x-5 gap-y-2 mb-3">
+        <label className="text-sm flex-1 min-w-[130px]">
+          <span className="flex justify-between font-semibold"><span>Master Heavy-Bass Volume</span><b className="mono text-[var(--amber)]">{hbVol}</b></span>
+          <input type="range" min={0} max={120} value={hbVol} className="w-full" aria-label="Master Heavy-Bass Volume"
+            onChange={(e) => setHbVol(parseInt(e.target.value, 10))} />
+        </label>
+        <label className="text-sm flex-1 min-w-[130px]">
+          <span className="flex justify-between font-semibold"><span>Sub-Boost</span><b className="mono text-[var(--amber)]">{hbSub}</b></span>
+          <input type="range" min={0} max={100} value={hbSub} className="w-full" aria-label="Sub-Boost"
+            onChange={(e) => setHbSub(parseInt(e.target.value, 10))} />
+        </label>
+        <div>
+          <div className="text-xs uppercase tracking-wider text-[var(--muted)] font-bold mb-1">Tonhöhe / Root-Note</div>
+          <div className="flex gap-1" role="group" aria-label="Root-Note">
+            {HB_ROOTS.map((r) => (
+              <button key={r.midi} aria-pressed={hbRoot === r.midi}
+                onClick={() => { setHbRoot(r.midi); }}
+                className={`px-2.5 py-2 rounded-lg font-bold text-sm transition active:scale-95 ${hbRoot === r.midi
+                  ? 'bg-[var(--orange)] text-black' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {r.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <label className="text-sm flex-1 min-w-[150px]">
+          <span className="flex justify-between font-semibold"><span>Tempo (sync Drum Machine)</span><b className="mono text-[var(--amber)]">{Math.round(bpm)} BPM</b></span>
+          <input type="range" min={40} max={220} value={bpm} className="w-full" aria-label="Tempo synchron zur Drum Machine"
+            onChange={(e) => setBpm(parseInt(e.target.value, 10))} />
+        </label>
+      </div>
+
+      {/* 24 Buttons: Handy 4x6, ab sm 6x4 */}
+      <div className="grid grid-cols-4 sm:grid-cols-6 gap-2" role="group" aria-label="24 Heavy Bass Buttons">
+        {HEAVY_BASS.map((def, idx) => {
+          const adopted = Boolean(hbTracks[idx]);
+          const holding = hbHold?.idx === idx;
+          const p = holding ? hbHold.p : 0;
+          return (
+            <div key={def.type} className="flex flex-col gap-1 min-w-0">
+              <button
+                aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} abspielen, 2 Sekunden halten zum ${adopted ? 'Entfernen aus der' : 'Übernehmen in die'} Drum Machine`}
+                aria-pressed={adopted}
+                className="relative overflow-hidden rounded-xl border-2 px-1 py-2.5 sm:py-3.5 min-h-[68px] sm:min-h-[84px] touch-none select-none transition active:scale-95"
+                style={{
+                  borderColor: adopted ? '#fff' : def.color,
+                  background: `linear-gradient(160deg, ${def.color}dd, ${def.color}55 55%, #100a0c)`,
+                  boxShadow: adopted ? `0 0 0 2px ${def.color}, 0 0 26px ${def.color}` : `0 0 14px ${def.color}66`,
+                }}
+                onPointerDown={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId); hbHoldStart(idx); }}
+                onPointerUp={() => hbHoldEnd(idx)}
+                onPointerCancel={() => hbHoldEnd(idx)}
+                onContextMenu={(e) => e.preventDefault()}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) { e.preventDefault(); hbHoldStart(idx); }
+                }}
+                onKeyUp={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hbHoldEnd(idx); } }}>
+                <span key={hbFx[idx] ?? 0} className={`relative z-10 flex flex-col items-center gap-0.5 ${(hbFx[idx] ?? 0) > 0 ? 'pad-hit' : ''}`}>
+                  <span className="mono text-[10px] sm:text-[11px] font-black tracking-widest text-white/85">
+                    BASS {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <span className="font-black text-[11px] sm:text-sm leading-tight text-white text-center [overflow-wrap:anywhere]"
+                    style={{ textShadow: '0 1px 6px rgba(0,0,0,.8)' }}>
+                    {def.type}
+                  </span>
+                  <span className="mono text-[9px] sm:text-[10px] font-bold text-white/75">
+                    {adopted ? '✓ IN DRUM MACHINE' : holding ? `halten … ${Math.round(p * 100)} %` : 'tippen · 2 s halten'}
+                  </span>
+                </span>
+                {holding && (
+                  <span className="absolute left-0 bottom-0 h-2 bg-white transition-[width] duration-75" style={{ width: `${p * 100}%` }} aria-hidden />
+                )}
+                {holding && (
+                  <span className="absolute inset-0 rounded-xl border-4 border-white/80 pointer-events-none" aria-hidden
+                    style={{ clipPath: `inset(0 ${100 - p * 100}% 0 0)` }} />
+                )}
+              </button>
+              <button onClick={() => { ensureCtx(); hbToggleAdopt(idx); }} aria-pressed={adopted}
+                aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} ${adopted ? 'aus der Drum Machine entfernen' : 'in die Drum Machine übernehmen'}`}
+                className={`rounded-lg px-1 py-1.5 text-[9px] sm:text-[10px] font-black leading-tight transition active:scale-95 ${adopted
+                  ? 'bg-white text-black' : 'bg-black/60 border border-[var(--line)] text-[var(--muted)]'}`}>
+                {adopted ? '✓ IN DRUM MACHINE · ✕' : '＋ DRUM MACHINE'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <p className="text-xs text-[var(--muted)] mt-2.5">
+        Kurz tippen = sofort hören · <b className="text-white">2 Sekunden halten</b> (Fortschrittsbalken füllt sich, dann Vibration) = als eigene Spur in die Drum Machine übernehmen ·
+        erneut 2 s halten = entfernen. Mehrere Bässe gleichzeitig möglich – aktuell <b className="text-[var(--amber)]">{hbCount} übernommen</b>.
+        Tastatur/TV: Button fokussieren und Enter halten, oder den ＋-Knopf darunter drücken.
+      </p>
+    </section>
+  );
+
   /* ---------- Drum Machine (beide Modi) ---------- */
   const seqSection = (
     <section className={`${panel} p-3 sm:p-4`} aria-label="Drum Machine Step-Sequencer">
@@ -14068,6 +14766,10 @@ export default function App() {
             <Music size={15} /> Pattern → Notenblatt
           </button>
         )}
+        <button className={`${btn} bg-gradient-to-r from-[var(--red)] to-[var(--orange)] text-white`} onClick={hbGoTo}
+          aria-label={`Heavy Bass öffnen, ${hbCount} Bässe in der Drum Machine`}>
+          🔥 HEAVY BASS{hbCount > 0 ? ` · ${hbCount} drin` : ''}
+        </button>
         <div className="flex gap-1 ml-auto" aria-hidden>
           {[0, 1, 2, 3].map((b) => (
             <span key={b} className="w-2.5 h-2.5 rounded-full transition"
@@ -14135,9 +14837,47 @@ export default function App() {
               ))}
             </div>
           ))}
+          {/* Übernommene HEAVY-BASS-Spuren (2 s halten im Heavy-Bass-Bereich) */}
+          {Object.entries(hbTracks).sort((a, b) => Number(a[0]) - Number(b[0])).map(([k, tr]) => {
+            const idx = Number(k); const def = HEAVY_BASS[idx];
+            return (
+              <div key={k} className="grid gap-1 mb-1 items-center" style={{ gridTemplateColumns: '64px repeat(16, 1fr)' }}>
+                <span className="flex items-center gap-1 min-w-0">
+                  <button className="text-left text-[11px] font-black truncate flex-1 min-w-0" style={{ color: def.color }}
+                    onClick={() => hbPlay(idx)} title={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} vorhören`}>
+                    🔥{String(idx + 1).padStart(2, '0')} {def.type}
+                  </button>
+                  <button aria-pressed={tr.muted} aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} ${tr.muted ? 'entstummen' : 'stummschalten'}`}
+                    onClick={() => setHbTracks((prev) => ({ ...prev, [idx]: { ...prev[idx], muted: !prev[idx].muted } }))}
+                    className={`shrink-0 w-6 h-6 rounded text-[10px] font-black transition active:scale-90 ${tr.muted
+                      ? 'bg-[var(--red)] text-white' : 'bg-[var(--panel2)] border border-[var(--line)] text-[var(--muted)]'}`}>
+                    M
+                  </button>
+                </span>
+                {tr.steps.map((on, s) => (
+                  <button key={s} aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} Step ${s + 1} ${on ? 'an' : 'aus'}`} aria-pressed={on}
+                    onClick={() => {
+                      setHbTracks((prev) => {
+                        const steps = [...prev[idx].steps]; steps[s] = !steps[s];
+                        return { ...prev, [idx]: { ...prev[idx], steps } };
+                      });
+                      if (!on) hbPlay(idx);
+                    }}
+                    className="h-9 rounded-md border transition active:scale-90"
+                    style={{
+                      background: on ? def.color : s % 4 === 0 ? '#2a1410' : '#1a1216',
+                      borderColor: currentStep === s ? '#fff' : on ? def.color : 'var(--line)',
+                      boxShadow: on && !tr.muted ? `0 0 12px ${def.color}99` : undefined,
+                      opacity: tr.muted ? 0.35 : 1,
+                      outline: currentStep === s ? '2px solid rgba(255,255,255,.65)' : undefined,
+                    }} />
+                ))}
+              </div>
+            );
+          })}
         </div>
       </div>
-      <p className="text-xs text-[var(--muted)]">Steps anklicken zum Ein-/Ausschalten · Spurname anklicken zum Vorhören · Pattern läuft synchron – live dazu trommeln geht immer.</p>
+      <p className="text-xs text-[var(--muted)]">Steps anklicken zum Ein-/Ausschalten · Spurname anklicken zum Vorhören · Pattern läuft synchron – live dazu trommeln geht immer.{hbCount > 0 ? ` 🔥 ${hbCount} Heavy-Bass-Spur${hbCount > 1 ? 'en' : ''} dabei (M = stumm, Klirrfaktor + Kammerflimmern wirken live).` : ' 🔥 Heavy-Bass-Button 2 s halten = Bass-Spur hier einfügen.'}</p>
     </section>
   );
 
@@ -17636,6 +18376,13 @@ export default function App() {
                 ? 'bg-[var(--red)] text-white shadow-[0_0_24px_rgba(232,50,30,.45)]' : 'text-[var(--muted)] hover:text-white'}`}>
               <Drum size={18} className="shrink-0 hidden sm:block" /> SCHLAGZEUG
             </button>
+            <button onClick={hbGoTo} aria-label={`Heavy Bass öffnen, ${hbCount} Bässe in der Drum Machine`}
+              className="relative min-w-0 inline-flex items-center justify-center gap-1 sm:gap-2 px-0.5 sm:px-5 py-3 rounded-xl font-black sm:tracking-[0.08em] text-[8px] sm:text-base transition active:scale-95 bg-gradient-to-r from-[#7a1408] via-[var(--red)] to-[var(--orange)] text-white shadow-[0_0_24px_rgba(232,50,30,.55)]">
+              🔥 HEAVY BASS
+              <span className="absolute -top-1.5 -right-1.5 mono text-[9px] font-black bg-[var(--amber)] text-black rounded-full px-1.5 py-0.5 leading-none">
+                {hbCount > 0 ? `${hbCount} DRIN` : '24'}
+              </span>
+            </button>
             <button role="tab" aria-selected={view === 'violin'}
               onClick={() => { setView('violin'); stopListen(); learnRef.current.active = false; setPlayState('idle'); stopGroove(); setGrooveState('idle'); stopAllSax(); setSaxPlayState('idle'); setSaxBacking('aus'); stopBlech(); setBlechPlayState('idle'); setBlechBacking('aus'); ensureCtx(); }}
               className={`min-w-0 inline-flex items-center justify-center gap-1 sm:gap-2 px-0.5 sm:px-5 py-3 rounded-xl font-bold sm:tracking-[0.1em] text-[9px] sm:text-base transition active:scale-95 ${view === 'violin'
@@ -18438,6 +19185,9 @@ export default function App() {
                 ))}
               </div>
             </section>
+
+            {/* ===== HEAVY BASS: 24 Buttons, 2 s halten = Drum Machine ===== */}
+            {heavyBassSection}
 
             {/* ===== Drum Machine prominent + Pads ===== */}
             <div className="grid lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] gap-4 mt-4">

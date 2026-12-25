@@ -192,8 +192,8 @@ export function startSaxTone(ctx: BaseAudioContext, dest: AudioNode, soundingMid
   noiseSrc.connect(bp); bp.connect(ng); ng.connect(growlGain);
   noiseSrc.start(time);
 
-  const peak = Math.max(0.02, vel) * 0.42 * type.gain * mp.gain * (subtone ? 0.55 : 1);
-  const attack = tech === 'Staccato' ? 0.012 : subtone ? 0.14 : tech === 'Legato' ? 0.05 : 0.045;
+  const peak = Math.max(0.02, vel) * 0.58 * type.gain * mp.gain * (subtone ? 0.55 : 1);
+  const attack = tech === 'Staccato' ? 0.012 : subtone ? 0.14 : tech === 'Legato' ? 0.04 : 0.028;
   out.gain.setValueAtTime(0.0001, time);
   out.gain.exponentialRampToValueAtTime(peak, time + attack);
   out.gain.setTargetAtTime(peak * 0.92, time + attack, 0.4);
@@ -227,7 +227,7 @@ export function startSaxTone(ctx: BaseAudioContext, dest: AudioNode, soundingMid
     },
     setLevel: (v) => {
       try {
-        out.gain.setTargetAtTime(Math.max(0.015, v) * 0.42 * type.gain * mp.gain * (subtone ? 0.55 : 1), ctx.currentTime, 0.05);
+        out.gain.setTargetAtTime(Math.max(0.015, v) * 0.58 * type.gain * mp.gain * (subtone ? 0.55 : 1), ctx.currentTime, 0.05);
         filter.frequency.setTargetAtTime(Math.min(9000, 650 + bright * (0.6 + v) * 2000), ctx.currentTime, 0.06);
       } catch { /* noop */ }
     },

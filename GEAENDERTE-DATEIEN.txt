@@ -1,8 +1,10 @@
-Geänderte/neue Dateien:
+Audio-Fix + Heavy Bass. Geaendert/neu:
 legacy/App.monolith.tsx.txt
-src/index.css
 src/app/App.tsx
-src/core/piano-data.tsx
+src/audio/audio-engine.tsx
 src/core/device-mode.tsx
+src/instruments/heavy-bass/README.md
+src/instruments/heavy-bass/index.tsx
+src/instruments/saxophon/index.tsx
 
-Inhalt des Ordners musik-studio-xxl über das Repo kopieren, committen, pushen. Render baut neu.
+Ordnerinhalt ueber Repo kopieren, committen, pushen.

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Square, Circle, Repeat, Trash2, Download, HelpCircle, X, Volume2, Music, Drum, Piano, Save, FolderOpen, Star, Check, RotateCcw, Gauge, Disc3, ListMusic, Sparkles, ChevronLeft, ChevronRight, Zap, SlidersHorizontal, Music4, AudioLines, Target, Waves, Wind, BookOpen, Leaf, Timer, Hand } from 'lucide-react';
+import { AudioFixBar, audioFixPanic, audioFixResume } from '../audio/audio-engine';
 import { Instrument } from './piano-data';
-
 
 /* ============================== Geräte-Modus: Handy / PC / Smart-TV ============================== */
 
@@ -80,6 +80,17 @@ export function DeviceLayer(props: {
       } catch { /* Wahl gilt trotzdem für diese Sitzung */ }
     })();
   };
+
+  /* Instrumentwechsel: gehaltene Töne des alten Instruments sauber stoppen
+     (kein Dauerbrummen/Überlappen), Audio bleibt entsperrt. */
+  const prevViewRef = useRef(props.view);
+  useEffect(() => {
+    if (prevViewRef.current !== props.view) {
+      prevViewRef.current = props.view;
+      audioFixPanic();
+      audioFixResume(false);
+    }
+  }, [props.view]);
 
   /* Modus ans Dokument geben (CSS skaliert Handy/PC/TV), Auto bei Resize/Drehen neu erkennen */
   useEffect(() => {
@@ -289,6 +300,7 @@ export function DeviceLayer(props: {
           ? Tasten
         </button>
       </div>
+      <AudioFixBar />
 
       {mode === 'handy' && portrait && !hintOff && (props.view === 'piano' || props.view === 'guitar' || props.view === 'bass') && (
         <div className="fixed left-2 right-2 bottom-[calc(76px+env(safe-area-inset-bottom))] z-40 flex items-center gap-2 rounded-xl border border-[var(--amber)] bg-black/90 px-3 py-2 text-sm font-semibold" role="status">

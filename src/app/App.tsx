@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Square, Circle, Repeat, Trash2, Download, HelpCircle, X, Volume2, Music, Drum, Piano, Save, FolderOpen, Star, Check, RotateCcw, Gauge, Disc3, ListMusic, Sparkles, ChevronLeft, ChevronRight, Zap, SlidersHorizontal, Music4, AudioLines, Target, Waves, Wind, BookOpen, Leaf, Timer, Hand } from 'lucide-react';
+import { audioFixResume } from '../audio/audio-engine';
 import { Voice, noiseBuffer, playDrumSound, playKitSound, startTone } from '../audio/synthesis';
 import { Knob } from '../components/Knob';
 import { DeviceLayer } from '../core/device-mode';
@@ -9,6 +10,7 @@ import { BassLiveNote, BassMode, playBassNote } from '../instruments/e-bass/inde
 import { GUITAR_AMPS, GUITAR_CHORDS, GUITAR_COLORS, GUITAR_PRESETS, GUITAR_SONGS, GUITAR_TUNINGS, GUITAR_TYPES, GuitarAmpId, GuitarColorId, GuitarFxState, GuitarLiveNote, GuitarSheet, GuitarSheetNote, GuitarTab, GuitarTuningId, GuitarTypeId, GuitarVoice, driveCurve, gStringName, guitarTuningOf, guitarTypeOf, playGuitarNote } from '../instruments/e-gitarre/index';
 import { VTechnique, VVariant, VVoice, V_DYNAMICS, V_SONGS, V_STRINGS, V_TECHNIQUES, V_VARIANTS, bestStringPos, encodeWAV, fingerFor, startViolinTone } from '../instruments/geige/index';
 import { HarpXyloMode, KaraokePanel, LibEntry, TrackLibrary, playHarpTone, playXyloTone } from '../instruments/harfe-xylophon/index';
+import { HB_ROOTS, HEAVY_BASS, HbLiveMeter, HbOpts, HbTrack, playHeavyBass } from '../instruments/heavy-bass/index';
 import { TubeLiveNote, TubesMode } from '../instruments/plastikrohre/index';
 import { FluteLiveNote, FluteMode, startFluteTone } from '../instruments/querfloete/index';
 import { SAX_KEY_LABELS, SAX_MOUTHPIECES, SAX_SONGS, SAX_TECHNIQUES, SAX_TYPES, SaxKeyId, SaxMouthpiece, SaxSheet, SaxSheetNote, SaxTechnique, SaxTypeId, SaxVoice, saxFingering, saxMidiFromKeys, saxTypeOf, startSaxTone } from '../instruments/saxophon/index';
@@ -86,6 +88,17 @@ export default function App() {
   const [metronome, setMetronome] = useState(false);
   const [swing, setSwing] = useState(0);
   const [currentStep, setCurrentStep] = useState(-1);
+  /* HEAVY BASS */
+  const [hbTracks, setHbTracks] = useState<Record<number, HbTrack>>({});
+  const [hbKlirr, setHbKlirr] = useState(10);
+  const [hbFlimmer, setHbFlimmer] = useState(18);
+  const [hbVol, setHbVol] = useState(85);
+  const [hbSub, setHbSub] = useState(70);
+  const [hbRoot, setHbRoot] = useState(29);
+  const [hbHold, setHbHold] = useState<{ idx: number; p: number } | null>(null);
+  const [hbFx, setHbFx] = useState<Record<number, number>>({});
+  const [hbMsg, setHbMsg] = useState('Kurz tippen = Bass hören · 2 Sekunden halten = in die Drum Machine übernehmen.');
+  const hbHoldRef = useRef<{ idx: number; timer: number | null; done: boolean }>({ idx: -1, timer: null, done: false });
   const [recording, setRecording] = useState(false);
   const [counting, setCounting] = useState(0);
   const [countIn, setCountIn] = useState(false);
@@ -307,6 +320,8 @@ export default function App() {
   const swingRef = useRef(swing); swingRef.current = swing;
   const metronomeRef = useRef(metronome); metronomeRef.current = metronome;
   const seqPlayingRef = useRef(false); seqPlayingRef.current = seqPlaying;
+  const hbRef = useRef<{ tracks: Record<number, HbTrack>; opts: HbOpts }>({ tracks: {}, opts: { klirr: 10, flimmer: 18, vol: 85, sub: 70, root: 29, bpm: 120 } });
+  hbRef.current = { tracks: hbTracks, opts: { klirr: hbKlirr, flimmer: hbFlimmer, vol: hbVol, sub: hbSub, root: hbRoot, bpm } };
   const viewRef = useRef(view); viewRef.current = view;
   const kitRef = useRef(kit); kitRef.current = kit;
   const mixerRef = useRef(mixer); mixerRef.current = mixer;
@@ -477,7 +492,9 @@ export default function App() {
       wet.gain.value = (cfg.reverb / 100) * (cfg.volume / 100) * 0.55;
       filter.frequency.value = 300 * Math.pow(60, cfg.filterHz / 100);
     }
-    /* Autoplay-Policy: bei jedem Aufruf entsperren, auch bei 'interrupted' (iOS) */
+    /* Autoplay-Policy: bei jedem Aufruf entsperren, auch bei 'interrupted' (iOS).
+       audioFixResume nutzt denselben globalen Context + Master-Limiter-Kette. */
+    audioFixResume(false);
     if (ctxRef.current.state !== 'running') void ctxRef.current.resume().catch(() => {});
     return ctxRef.current;
   }, []);
@@ -957,6 +974,13 @@ export default function App() {
               } else {
                 playDrumSound(c, masterRef.current!.input, track.sound, step % 4 === 0 ? 1 : 0.8, t, 'A');
               }
+            }
+          });
+          /* HEAVY-BASS-Spuren laufen im selben Drum-Machine-Loop (Tempo-Sync, Klirr + Flimmer live) */
+          Object.entries(hbRef.current.tracks).forEach(([k, tr]) => {
+            if (!tr.muted && tr.steps[step]) {
+              playHeavyBass(c, masterRef.current!.input, Number(k), t,
+                { ...hbRef.current.opts, bpm: stateRef.current.bpm }, step % 4 === 0 ? 1 : 0.85);
             }
           });
         }
@@ -3642,6 +3666,214 @@ export default function App() {
     </section>
   );
 
+  /* ---------- HEAVY BASS Panel ---------- */
+  const hbCount = Object.keys(hbTracks).length;
+  const hbPlay = (idx: number) => {
+    const ctx = ensureCtx();
+    playHeavyBass(ctx, masterRef.current!.input, idx, ctx.currentTime,
+      { klirr: hbKlirr, flimmer: hbFlimmer, vol: hbVol, sub: hbSub, root: hbRoot, bpm });
+    setHbFx((f) => ({ ...f, [idx]: (f[idx] ?? 0) + 1 }));
+    setLastNote(`BASS ${String(idx + 1).padStart(2, '0')} ${HEAVY_BASS[idx].type}`);
+  };
+  const hbToggleAdopt = (idx: number) => {
+    const def = HEAVY_BASS[idx];
+    if (hbTracks[idx]) {
+      setHbTracks((prev) => { const n = { ...prev }; delete n[idx]; return n; });
+      setHbMsg(`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} aus der Drum Machine entfernt.`);
+    } else {
+      setHbTracks((prev) => ({ ...prev, [idx]: { steps: def.pattern.split('').map((c) => c === 'x'), muted: false } }));
+      ensureCtx(); setSeqPlaying(true);
+      setHbMsg(`✓ BASS ${String(idx + 1).padStart(2, '0')} ${def.type} IN DRUM MACHINE – eigene Spur unten, Loop läuft (${Math.round(bpm)} BPM). Steps dort editierbar, M = stumm.`);
+    }
+    try { navigator.vibrate?.(90); } catch { /* kein Vibrationsmotor */ }
+  };
+  const hbHoldStart = (idx: number) => {
+    hbPlay(idx);
+    if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+    const started = performance.now();
+    hbHoldRef.current = { idx, timer: null, done: false };
+    setHbHold({ idx, p: 0 });
+    hbHoldRef.current.timer = window.setInterval(() => {
+      const p = Math.min(1, (performance.now() - started) / 2000);
+      setHbHold({ idx, p });
+      if (p >= 1 && !hbHoldRef.current.done) {
+        hbHoldRef.current.done = true;
+        if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+        hbHoldRef.current.timer = null;
+        hbToggleAdopt(idx);
+      }
+    }, 50);
+  };
+  const hbHoldEnd = (idx: number) => {
+    if (hbHoldRef.current.idx !== idx) return;
+    if (hbHoldRef.current.timer !== null) window.clearInterval(hbHoldRef.current.timer);
+    hbHoldRef.current = { idx: -1, timer: null, done: false };
+    setHbHold(null);
+  };
+  const hbGoTo = () => {
+    setView('drums'); ensureCtx();
+    window.setTimeout(() => document.getElementById('heavy-bass')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 90);
+  };
+  const heavyBassSection = (
+    <section id="heavy-bass" className={`${panel} mt-4 p-3 sm:p-4`} aria-label="Heavy Bass – 24 Bass-Buttons"
+      style={{ borderColor: '#7a2a08', background: 'linear-gradient(180deg,#1d0f08,#141014 55%,var(--panel))' }}>
+      <div className="flex flex-wrap items-center gap-2 mb-2">
+        <Zap size={20} className="text-[var(--orange)]" />
+        <h2 className="font-black text-lg sm:text-xl tracking-wide">🔥 HEAVY BASS</h2>
+        <span className="mono text-xs sm:text-sm font-bold rounded-full px-2.5 py-1 bg-[var(--red)] text-white" role="status">
+          {hbCount} von 24 IN DRUM MACHINE
+        </span>
+        <button className={`${btn} ml-auto ${seqPlaying ? 'bg-white text-black' : 'bg-[var(--red)] text-white'}`}
+          onClick={() => { ensureCtx(); setSeqPlaying(!seqPlaying); }}>
+          {seqPlaying ? <Square size={15} /> : <Play size={15} />} Drum-Machine-Loop {seqPlaying ? 'Stopp' : 'Play'} · {Math.round(bpm)} BPM
+        </button>
+      </div>
+      <p className="text-sm text-[var(--muted)] mb-3" role="status">{hbMsg}</p>
+
+      {/* Klirrfaktor + Kammerflimmern */}
+      <div className="grid md:grid-cols-2 gap-3 mb-3">
+        <div className="rounded-xl border border-[#5a3a08] bg-black/45 p-3">
+          <label className="flex items-baseline justify-between gap-2 font-bold">
+            <span>⚡ KLIRRFAKTOR</span>
+            <span className="mono text-[var(--amber)]">{hbKlirr.toFixed(hbKlirr < 10 ? 1 : 0)} % THD</span>
+          </label>
+          <input type="range" min={0} max={100} step={0.1} value={hbKlirr} className="w-full mt-1"
+            aria-label="Klirrfaktor in Prozent THD"
+            onChange={(e) => { ensureCtx(); setHbKlirr(parseFloat(e.target.value)); }} />
+          <div className="flex flex-wrap gap-1.5 mt-1" role="group" aria-label="Klirrfaktor-Presets">
+            {([['Sauber', 0.1], ['Warm', 3], ['Röhre', 10], ['Heavy', 35], ['Kaputt', 80]] as [string, number][]).map(([label, v]) => (
+              <button key={label} aria-pressed={hbKlirr === v} onClick={() => { ensureCtx(); setHbKlirr(v); }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition active:scale-95 ${hbKlirr === v
+                  ? 'bg-[var(--amber)] text-black' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {label} {String(v).replace('.', ',')} %
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-[var(--muted)] mt-1.5">Waveshaper-Verzerrung, Sättigung &amp; Obertöne – wirkt live auf alle 24 Buttons und Drum-Machine-Spuren.</p>
+        </div>
+        <div className="rounded-xl border border-[#5a1020] bg-black/45 p-3">
+          <label className="flex items-baseline justify-between gap-2 font-bold">
+            <span>🫀 KAMMERFLIMMERN</span>
+            <span className={`mono ${hbFlimmer > 55 ? 'text-[var(--red)]' : 'text-[var(--amber)]'}`}>{hbFlimmer} / 100</span>
+          </label>
+          <input type="range" min={0} max={100} step={1} value={hbFlimmer} className="w-full mt-1"
+            aria-label="Kammerflimmern Stärke"
+            onChange={(e) => { ensureCtx(); setHbFlimmer(parseInt(e.target.value, 10)); }} />
+          <div className="flex flex-wrap gap-1.5 mt-1" role="group" aria-label="Kammerflimmern-Presets">
+            {([['Ruhig', 0], ['Flimmern', 35], ['Kammerflimmern extrem', 90]] as [string, number][]).map(([label, v]) => (
+              <button key={label} aria-pressed={hbFlimmer === v} onClick={() => { ensureCtx(); setHbFlimmer(v); }}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition active:scale-95 ${hbFlimmer === v
+                  ? 'bg-[var(--red)] text-white' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {label}
+              </button>
+            ))}
+            <button onClick={() => { ensureCtx(); setHbFlimmer(0); setHbMsg('⚡ Defibrillator-Reset: Puls wieder ruhig und stabil.'); try { navigator.vibrate?.([40, 40, 120]); } catch { /* noop */ } }}
+              className="px-2.5 py-1.5 rounded-md text-xs font-black bg-white text-black transition active:scale-95">
+              ⚡ Defibrillator-Reset
+            </button>
+          </div>
+          <p className="text-[11px] text-[var(--muted)] mt-1.5">Unregelmäßiges Pulsieren: zufällige Timing-, Lautstärke- &amp; Filter-Schwankungen. Spaß-Regler – kein medizinisches Gerät.</p>
+        </div>
+      </div>
+      <div className="rounded-xl border border-[var(--line)] bg-black/45 px-3 py-2 mb-3">
+        <HbLiveMeter klirr={hbKlirr} flimmer={hbFlimmer} bpm={Math.round(bpm)} />
+      </div>
+
+      {/* Master / Sub / Root / Tempo */}
+      <div className="flex flex-wrap items-end gap-x-5 gap-y-2 mb-3">
+        <label className="text-sm flex-1 min-w-[130px]">
+          <span className="flex justify-between font-semibold"><span>Master Heavy-Bass Volume</span><b className="mono text-[var(--amber)]">{hbVol}</b></span>
+          <input type="range" min={0} max={120} value={hbVol} className="w-full" aria-label="Master Heavy-Bass Volume"
+            onChange={(e) => setHbVol(parseInt(e.target.value, 10))} />
+        </label>
+        <label className="text-sm flex-1 min-w-[130px]">
+          <span className="flex justify-between font-semibold"><span>Sub-Boost</span><b className="mono text-[var(--amber)]">{hbSub}</b></span>
+          <input type="range" min={0} max={100} value={hbSub} className="w-full" aria-label="Sub-Boost"
+            onChange={(e) => setHbSub(parseInt(e.target.value, 10))} />
+        </label>
+        <div>
+          <div className="text-xs uppercase tracking-wider text-[var(--muted)] font-bold mb-1">Tonhöhe / Root-Note</div>
+          <div className="flex gap-1" role="group" aria-label="Root-Note">
+            {HB_ROOTS.map((r) => (
+              <button key={r.midi} aria-pressed={hbRoot === r.midi}
+                onClick={() => { setHbRoot(r.midi); }}
+                className={`px-2.5 py-2 rounded-lg font-bold text-sm transition active:scale-95 ${hbRoot === r.midi
+                  ? 'bg-[var(--orange)] text-black' : 'bg-[var(--panel2)] border border-[var(--line)]'}`}>
+                {r.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <label className="text-sm flex-1 min-w-[150px]">
+          <span className="flex justify-between font-semibold"><span>Tempo (sync Drum Machine)</span><b className="mono text-[var(--amber)]">{Math.round(bpm)} BPM</b></span>
+          <input type="range" min={40} max={220} value={bpm} className="w-full" aria-label="Tempo synchron zur Drum Machine"
+            onChange={(e) => setBpm(parseInt(e.target.value, 10))} />
+        </label>
+      </div>
+
+      {/* 24 Buttons: Handy 4x6, ab sm 6x4 */}
+      <div className="grid grid-cols-4 sm:grid-cols-6 gap-2" role="group" aria-label="24 Heavy Bass Buttons">
+        {HEAVY_BASS.map((def, idx) => {
+          const adopted = Boolean(hbTracks[idx]);
+          const holding = hbHold?.idx === idx;
+          const p = holding ? hbHold.p : 0;
+          return (
+            <div key={def.type} className="flex flex-col gap-1 min-w-0">
+              <button
+                aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} abspielen, 2 Sekunden halten zum ${adopted ? 'Entfernen aus der' : 'Übernehmen in die'} Drum Machine`}
+                aria-pressed={adopted}
+                className="relative overflow-hidden rounded-xl border-2 px-1 py-2.5 sm:py-3.5 min-h-[68px] sm:min-h-[84px] touch-none select-none transition active:scale-95"
+                style={{
+                  borderColor: adopted ? '#fff' : def.color,
+                  background: `linear-gradient(160deg, ${def.color}dd, ${def.color}55 55%, #100a0c)`,
+                  boxShadow: adopted ? `0 0 0 2px ${def.color}, 0 0 26px ${def.color}` : `0 0 14px ${def.color}66`,
+                }}
+                onPointerDown={(e) => { e.preventDefault(); (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId); hbHoldStart(idx); }}
+                onPointerUp={() => hbHoldEnd(idx)}
+                onPointerCancel={() => hbHoldEnd(idx)}
+                onContextMenu={(e) => e.preventDefault()}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) { e.preventDefault(); hbHoldStart(idx); }
+                }}
+                onKeyUp={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hbHoldEnd(idx); } }}>
+                <span key={hbFx[idx] ?? 0} className={`relative z-10 flex flex-col items-center gap-0.5 ${(hbFx[idx] ?? 0) > 0 ? 'pad-hit' : ''}`}>
+                  <span className="mono text-[10px] sm:text-[11px] font-black tracking-widest text-white/85">
+                    BASS {String(idx + 1).padStart(2, '0')}
+                  </span>
+                  <span className="font-black text-[11px] sm:text-sm leading-tight text-white text-center [overflow-wrap:anywhere]"
+                    style={{ textShadow: '0 1px 6px rgba(0,0,0,.8)' }}>
+                    {def.type}
+                  </span>
+                  <span className="mono text-[9px] sm:text-[10px] font-bold text-white/75">
+                    {adopted ? '✓ IN DRUM MACHINE' : holding ? `halten … ${Math.round(p * 100)} %` : 'tippen · 2 s halten'}
+                  </span>
+                </span>
+                {holding && (
+                  <span className="absolute left-0 bottom-0 h-2 bg-white transition-[width] duration-75" style={{ width: `${p * 100}%` }} aria-hidden />
+                )}
+                {holding && (
+                  <span className="absolute inset-0 rounded-xl border-4 border-white/80 pointer-events-none" aria-hidden
+                    style={{ clipPath: `inset(0 ${100 - p * 100}% 0 0)` }} />
+                )}
+              </button>
+              <button onClick={() => { ensureCtx(); hbToggleAdopt(idx); }} aria-pressed={adopted}
+                aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} ${adopted ? 'aus der Drum Machine entfernen' : 'in die Drum Machine übernehmen'}`}
+                className={`rounded-lg px-1 py-1.5 text-[9px] sm:text-[10px] font-black leading-tight transition active:scale-95 ${adopted
+                  ? 'bg-white text-black' : 'bg-black/60 border border-[var(--line)] text-[var(--muted)]'}`}>
+                {adopted ? '✓ IN DRUM MACHINE · ✕' : '＋ DRUM MACHINE'}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <p className="text-xs text-[var(--muted)] mt-2.5">
+        Kurz tippen = sofort hören · <b className="text-white">2 Sekunden halten</b> (Fortschrittsbalken füllt sich, dann Vibration) = als eigene Spur in die Drum Machine übernehmen ·
+        erneut 2 s halten = entfernen. Mehrere Bässe gleichzeitig möglich – aktuell <b className="text-[var(--amber)]">{hbCount} übernommen</b>.
+        Tastatur/TV: Button fokussieren und Enter halten, oder den ＋-Knopf darunter drücken.
+      </p>
+    </section>
+  );
+
   /* ---------- Drum Machine (beide Modi) ---------- */
   const seqSection = (
     <section className={`${panel} p-3 sm:p-4`} aria-label="Drum Machine Step-Sequencer">
@@ -3662,6 +3894,10 @@ export default function App() {
             <Music size={15} /> Pattern → Notenblatt
           </button>
         )}
+        <button className={`${btn} bg-gradient-to-r from-[var(--red)] to-[var(--orange)] text-white`} onClick={hbGoTo}
+          aria-label={`Heavy Bass öffnen, ${hbCount} Bässe in der Drum Machine`}>
+          🔥 HEAVY BASS{hbCount > 0 ? ` · ${hbCount} drin` : ''}
+        </button>
         <div className="flex gap-1 ml-auto" aria-hidden>
           {[0, 1, 2, 3].map((b) => (
             <span key={b} className="w-2.5 h-2.5 rounded-full transition"
@@ -3729,9 +3965,47 @@ export default function App() {
               ))}
             </div>
           ))}
+          {/* Übernommene HEAVY-BASS-Spuren (2 s halten im Heavy-Bass-Bereich) */}
+          {Object.entries(hbTracks).sort((a, b) => Number(a[0]) - Number(b[0])).map(([k, tr]) => {
+            const idx = Number(k); const def = HEAVY_BASS[idx];
+            return (
+              <div key={k} className="grid gap-1 mb-1 items-center" style={{ gridTemplateColumns: '64px repeat(16, 1fr)' }}>
+                <span className="flex items-center gap-1 min-w-0">
+                  <button className="text-left text-[11px] font-black truncate flex-1 min-w-0" style={{ color: def.color }}
+                    onClick={() => hbPlay(idx)} title={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} vorhören`}>
+                    🔥{String(idx + 1).padStart(2, '0')} {def.type}
+                  </button>
+                  <button aria-pressed={tr.muted} aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} ${tr.muted ? 'entstummen' : 'stummschalten'}`}
+                    onClick={() => setHbTracks((prev) => ({ ...prev, [idx]: { ...prev[idx], muted: !prev[idx].muted } }))}
+                    className={`shrink-0 w-6 h-6 rounded text-[10px] font-black transition active:scale-90 ${tr.muted
+                      ? 'bg-[var(--red)] text-white' : 'bg-[var(--panel2)] border border-[var(--line)] text-[var(--muted)]'}`}>
+                    M
+                  </button>
+                </span>
+                {tr.steps.map((on, s) => (
+                  <button key={s} aria-label={`BASS ${String(idx + 1).padStart(2, '0')} ${def.type} Step ${s + 1} ${on ? 'an' : 'aus'}`} aria-pressed={on}
+                    onClick={() => {
+                      setHbTracks((prev) => {
+                        const steps = [...prev[idx].steps]; steps[s] = !steps[s];
+                        return { ...prev, [idx]: { ...prev[idx], steps } };
+                      });
+                      if (!on) hbPlay(idx);
+                    }}
+                    className="h-9 rounded-md border transition active:scale-90"
+                    style={{
+                      background: on ? def.color : s % 4 === 0 ? '#2a1410' : '#1a1216',
+                      borderColor: currentStep === s ? '#fff' : on ? def.color : 'var(--line)',
+                      boxShadow: on && !tr.muted ? `0 0 12px ${def.color}99` : undefined,
+                      opacity: tr.muted ? 0.35 : 1,
+                      outline: currentStep === s ? '2px solid rgba(255,255,255,.65)' : undefined,
+                    }} />
+                ))}
+              </div>
+            );
+          })}
         </div>
       </div>
-      <p className="text-xs text-[var(--muted)]">Steps anklicken zum Ein-/Ausschalten · Spurname anklicken zum Vorhören · Pattern läuft synchron – live dazu trommeln geht immer.</p>
+      <p className="text-xs text-[var(--muted)]">Steps anklicken zum Ein-/Ausschalten · Spurname anklicken zum Vorhören · Pattern läuft synchron – live dazu trommeln geht immer.{hbCount > 0 ? ` 🔥 ${hbCount} Heavy-Bass-Spur${hbCount > 1 ? 'en' : ''} dabei (M = stumm, Klirrfaktor + Kammerflimmern wirken live).` : ' 🔥 Heavy-Bass-Button 2 s halten = Bass-Spur hier einfügen.'}</p>
     </section>
   );
 
@@ -7230,6 +7504,13 @@ export default function App() {
                 ? 'bg-[var(--red)] text-white shadow-[0_0_24px_rgba(232,50,30,.45)]' : 'text-[var(--muted)] hover:text-white'}`}>
               <Drum size={18} className="shrink-0 hidden sm:block" /> SCHLAGZEUG
             </button>
+            <button onClick={hbGoTo} aria-label={`Heavy Bass öffnen, ${hbCount} Bässe in der Drum Machine`}
+              className="relative min-w-0 inline-flex items-center justify-center gap-1 sm:gap-2 px-0.5 sm:px-5 py-3 rounded-xl font-black sm:tracking-[0.08em] text-[8px] sm:text-base transition active:scale-95 bg-gradient-to-r from-[#7a1408] via-[var(--red)] to-[var(--orange)] text-white shadow-[0_0_24px_rgba(232,50,30,.55)]">
+              🔥 HEAVY BASS
+              <span className="absolute -top-1.5 -right-1.5 mono text-[9px] font-black bg-[var(--amber)] text-black rounded-full px-1.5 py-0.5 leading-none">
+                {hbCount > 0 ? `${hbCount} DRIN` : '24'}
+              </span>
+            </button>
             <button role="tab" aria-selected={view === 'violin'}
               onClick={() => { setView('violin'); stopListen(); learnRef.current.active = false; setPlayState('idle'); stopGroove(); setGrooveState('idle'); stopAllSax(); setSaxPlayState('idle'); setSaxBacking('aus'); stopBlech(); setBlechPlayState('idle'); setBlechBacking('aus'); ensureCtx(); }}
               className={`min-w-0 inline-flex items-center justify-center gap-1 sm:gap-2 px-0.5 sm:px-5 py-3 rounded-xl font-bold sm:tracking-[0.1em] text-[9px] sm:text-base transition active:scale-95 ${view === 'violin'
@@ -8032,6 +8313,9 @@ export default function App() {
                 ))}
               </div>
             </section>
+
+            {/* ===== HEAVY BASS: 24 Buttons, 2 s halten = Drum Machine ===== */}
+            {heavyBassSection}
 
             {/* ===== Drum Machine prominent + Pads ===== */}
             <div className="grid lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)] gap-4 mt-4">
