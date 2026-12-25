@@ -1,0 +1,78 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap');
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root{
+  --bg:#0a0a0c;
+  --panel:#16161a;
+  --panel2:#1e1e24;
+  --line:#2c2c34;
+  --ink:#f4f1ea;
+  --muted:#a49f96;
+  --red:#e8321e;
+  --orange:#ff7a1a;
+  --amber:#ffb020;
+  --lcd:#ffb020;
+  --paper:#f7f2e4;
+}
+html,body{background:var(--bg);}
+body{font-family:'Space Grotesk',system-ui,sans-serif;color:var(--ink);}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace;}
+input[type=range]{accent-color:var(--red);}
+.no-scrollbar::-webkit-scrollbar{display:none;}
+.no-scrollbar{scrollbar-width:none;}
+@keyframes padflash{0%{filter:brightness(2.2)}100%{filter:brightness(1)}}
+.pad-hit{animation:padflash .25s ease-out;}
+@keyframes recblink{0%,100%{opacity:1}50%{opacity:.25}}
+.rec-blink{animation:recblink 1s infinite;}
+@keyframes cymbalwobble{
+  0%{transform:rotate(0deg) scale(1.04);filter:brightness(1.9)}
+  25%{transform:rotate(-3.2deg) scale(1.01)}
+  50%{transform:rotate(2.6deg)}
+  75%{transform:rotate(-1.4deg)}
+  100%{transform:rotate(0deg);filter:brightness(1)}
+}
+.cymbal-hit{animation:cymbalwobble .55s ease-out;transform-origin:50% 50%;}
+@keyframes drumhit{
+  0%{transform:scale(.94);filter:brightness(1.85)}
+  45%{transform:scale(1.025)}
+  100%{transform:scale(1);filter:brightness(1)}
+}
+.drum-hit{animation:drumhit .32s ease-out;transform-origin:50% 50%;}
+@keyframes stickflash{0%{opacity:.95;transform:translate(-50%,-130%) rotate(-24deg) scale(1)}100%{opacity:0;transform:translate(-50%,-190%) rotate(-38deg) scale(.8)}}
+.stick-flash{animation:stickflash .3s ease-out forwards;}
+@keyframes spotlight{0%,100%{opacity:.5}50%{opacity:.85}}
+.spotlight{animation:spotlight 5s ease-in-out infinite;}
+@keyframes stringvibrate{0%,100%{transform:translateY(0)}25%{transform:translateY(.9px)}75%{transform:translateY(-.9px)}}
+.string-vibrate{animation:stringvibrate .07s linear infinite;}
+@keyframes stickhitl{0%{transform:rotate(-38deg)}35%{transform:rotate(-6deg)}100%{transform:rotate(-30deg)}}
+@keyframes stickhitr{0%{transform:rotate(38deg)}35%{transform:rotate(6deg)}100%{transform:rotate(30deg)}}
+.stick-hit-l{animation:stickhitl .28s ease-out;transform-origin:88% 92%;}
+.stick-hit-r{animation:stickhitr .28s ease-out;transform-origin:12% 92%;}
+@keyframes drumshake{0%,100%{transform:translateX(0) rotate(0)}20%{transform:translateX(-9px) rotate(-2.4deg)}45%{transform:translateX(9px) rotate(2.4deg)}70%{transform:translateX(-6px) rotate(-1.4deg)}}
+.drum-shake{animation:drumshake .5s ease-in-out;}
+@keyframes scenewobble{0%,100%{transform:translate(0,0)}20%{transform:translate(-4px,2px)}40%{transform:translate(4px,-2px)}60%{transform:translate(-3px,-1px)}80%{transform:translate(3px,1px)}}
+.scene-wobble{animation:scenewobble .55s ease-in-out 2;}
+@keyframes confettifall{0%{transform:translateY(-10px) rotate(0);opacity:1}100%{transform:translateY(340px) rotate(560deg);opacity:0}}
+.confetti-piece{animation:confettifall 2.3s ease-in forwards;}
+@keyframes tonguevibrate{0%,100%{transform:translate(-50%,-50%) rotate(var(--rot,0deg)) scale(1);filter:brightness(1.7)}30%{transform:translate(-50%,-50%) rotate(var(--rot,0deg)) scale(1.08)}60%{transform:translate(-50%,-50%) rotate(var(--rot,0deg)) scale(.97);filter:brightness(1.25)}}
+.tongue-hit{animation:tonguevibrate .45s ease-out;}
+@keyframes tongueripple{0%{transform:translate(-50%,-50%) scale(.25);opacity:.9}100%{transform:translate(-50%,-50%) scale(2.6);opacity:0}}
+.tongue-ripple{animation:tongueripple 1.1s ease-out forwards;}
+@keyframes breathe{0%,100%{transform:scale(.72)}50%{transform:scale(1.12)}}
+.breathe-circle{animation:breathe 8s ease-in-out infinite;}
+@keyframes malletstrike{0%{transform:translate(-50%,-150%) rotate(-32deg);opacity:1}45%{transform:translate(-50%,-96%) rotate(-8deg);opacity:1}100%{transform:translate(-50%,-140%) rotate(-26deg);opacity:0}}
+.mallet-strike{animation:malletstrike .42s ease-out forwards;}
+@keyframes zenglow{0%,100%{opacity:.45}50%{opacity:.8}}
+.zen-glow{animation:zenglow 6s ease-in-out infinite;}
+@keyframes bassslap{0%{transform:translateY(-26px) rotate(-24deg);opacity:1}45%{transform:translateY(2px) rotate(6deg)}100%{transform:translateY(-14px) rotate(-14deg);opacity:0}}
+.bass-slap{animation:bassslap .34s ease-out forwards;}
+@keyframes basspop{0%{transform:translateY(10px) scale(1);opacity:1}40%{transform:translateY(-16px) scale(1.15)}100%{transform:translateY(-30px) scale(.9);opacity:0}}
+.bass-pop{animation:basspop .36s ease-out forwards;}
+@keyframes bassfinger{0%{transform:translateY(-12px);opacity:1}50%{transform:translateY(4px)}100%{transform:translateY(-8px);opacity:0}}
+.bass-finger{animation:bassfinger .3s ease-out forwards;}
+@keyframes bassstringglow{0%{filter:brightness(2.4)}100%{filter:brightness(1)}}
+.bass-string-hit{animation:bassstringglow .5s ease-out;}
+@keyframes fluteair{0%{transform:translateX(0) scale(.6);opacity:0}25%{opacity:.95}100%{transform:translateX(130px) scale(1.2);opacity:0}}
+.flute-air{animation:fluteair .8s ease-out forwards;}
