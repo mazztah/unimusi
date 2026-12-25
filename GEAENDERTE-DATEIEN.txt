@@ -1,0 +1,8 @@
+Geänderte/neue Dateien:
+legacy/App.monolith.tsx.txt
+src/index.css
+src/app/App.tsx
+src/core/piano-data.tsx
+src/core/device-mode.tsx
+
+Inhalt des Ordners musik-studio-xxl über das Repo kopieren, committen, pushen. Render baut neu.

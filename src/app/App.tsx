@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Play, Square, Circle, Repeat, Trash2, Download, HelpCircle, X, Volume2, Music, Drum, Piano, Save, FolderOpen, Star, Check, RotateCcw, Gauge, Disc3, ListMusic, Sparkles, ChevronLeft, ChevronRight, Zap, SlidersHorizontal, Music4, AudioLines, Target, Waves, Wind, BookOpen, Leaf, Timer, Hand } from 'lucide-react';
 import { Voice, noiseBuffer, playDrumSound, playKitSound, startTone } from '../audio/synthesis';
 import { Knob } from '../components/Knob';
+import { DeviceLayer } from '../core/device-mode';
 import { BLAUEN_TITLE, INSTRUMENTS, Instrument, KEY_MAP, LiveNote, MIDI_TO_KEY, NOTE_NAMES, PAD_COLORS, PAD_KEYS, PAD_SOUNDS_A, PAD_SOUNDS_B, RecEvent, SEQ_PRESETS, SEQ_TRACKS, SONGS, Song, freq, isBlack, noteName } from '../core/piano-data';
 import { BLECH_FILLINGS, BLECH_SONGS, BLECH_STICKS, BLECH_TYPES, BLECH_ZONES, BLECH_ZONE_LIST, BlechFillingId, BlechSheet, BlechSheetNote, BlechStickId, BlechTypeId, BlechZone, blechTypeOf, playBlechSound } from '../instruments/blechtrommel/index';
 import { BassLiveNote, BassMode, playBassNote } from '../instruments/e-bass/index';
@@ -7456,6 +7457,15 @@ export default function App() {
             <Knob label="Filter" value={filterHz} min={0} max={100} onChange={setFilterHz} color="#06d6a0" />
             <Knob label="BPM" value={bpm} min={40} max={220} onChange={(v) => setBpm(Math.round(v))} color="#e8321e" />
           </div>
+
+          <DeviceLayer view={view} playing={playingBack} recording={recording} loopOn={loop} metronomeOn={metronome}
+            onPlayToggle={() => (playingBack ? stopPlayback() : startPlayback())}
+            onStop={stopPlayback}
+            onRecord={toggleRecord}
+            onLoop={() => setLoop(!loop)}
+            onMetronome={() => { ensureCtx(); setMetronome(!metronome); }}
+            onFirstInteract={ensureCtx}
+            onOctave={(dir) => setOctaveShift((o: number) => Math.max(-1, Math.min(1, o + dir)))} />
         </header>
 
         {/* ===== Transport ===== */}

@@ -76,3 +76,58 @@ input[type=range]{accent-color:var(--red);}
 .bass-string-hit{animation:bassstringglow .5s ease-out;}
 @keyframes fluteair{0%{transform:translateX(0) scale(.6);opacity:0}25%{opacity:.95}100%{transform:translateX(130px) scale(1.2);opacity:0}}
 .flute-air{animation:fluteair .8s ease-out forwards;}
+
+/* ===== Geräte-Modi: Handy / PC / Smart-TV (data-device am <html>) ===== */
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%;}
+body{overflow-x:clip;}
+button,a,select,input,[role="tab"],[role="slider"]{touch-action:manipulation;-webkit-tap-highlight-color:transparent;}
+[role="slider"]{touch-action:none;}
+img,svg,video,canvas{max-width:100%;}
+.device-acc-btn{margin-left:auto;flex-shrink:0;width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);color:var(--amber);font-size:18px;font-weight:900;line-height:1;}
+.device-collapsed>*:not(:first-child){display:none!important;}
+
+/* --- Android-Handy: 360–430px, kein Seitwärts-Scrollen, große Touch-Ziele --- */
+html[data-device="handy"]{font-size:15px;}
+html[data-device="handy"] [data-safe-area-inset-root]>div{max-width:430px!important;margin-inline:auto;padding-left:.5rem;padding-right:.5rem;padding-bottom:7.5rem;}
+html[data-device="handy"] [role="tablist"]>div{grid-template-columns:repeat(4,minmax(0,1fr))!important;}
+html[data-device="handy"] [role="tab"]{min-height:52px;font-size:10px!important;line-height:1.15;padding:.45rem .1rem;overflow-wrap:anywhere;}
+html[data-device="handy"] button{min-height:44px;}
+html[data-device="handy"] button[aria-label*="schalten"]{min-height:44px;min-width:44px;}
+html[data-device="handy"] select,html[data-device="handy"] input[type="text"],html[data-device="handy"] input:not([type]){font-size:16px;min-height:44px;}
+html[data-device="handy"] header{align-items:stretch;}
+html[data-device="handy"] header .ml-auto{margin-left:0;width:100%;justify-content:space-between;}
+html[data-device="handy"] h1{font-size:1.45rem;}
+html[data-device="handy"] h2{font-size:1.02rem;}
+html[data-device="handy"] section{max-width:100%;}
+html[data-device="handy"] section .overflow-x-auto>button{width:146px!important;}
+html[data-device="handy"] .grid[class*="lg:grid-cols"],html[data-device="handy"] .grid[class*="xl:grid-cols"]{grid-template-columns:minmax(0,1fr)!important;}
+html[data-device="handy"] svg{height:auto;}
+@media (orientation:landscape){
+  html[data-device="handy"] [data-safe-area-inset-root]>div{max-width:100%!important;}
+  html[data-device="handy"] [role="tablist"]>div{grid-template-columns:repeat(7,minmax(0,1fr))!important;}
+}
+
+/* --- PC: sichtbarer Tastatur-Fokus --- */
+html[data-device="pc"] :focus-visible{outline:3px solid var(--amber);outline-offset:2px;}
+
+/* --- Smart-TV: XXL, hoher Kontrast, dicker gelber Fokus-Rahmen --- */
+html[data-device="tv"]{font-size:clamp(16px,1.25vw,24px);--muted:#ddd6c6;--line:#5a5a66;}
+html[data-device="tv"] [data-safe-area-inset-root]>div{max-width:1860px;padding-bottom:5rem;}
+html[data-device="tv"] button,html[data-device="tv"] select,html[data-device="tv"] input{min-height:52px;}
+html[data-device="tv"] [role="tab"]{min-height:64px;}
+html[data-device="tv"] :focus,html[data-device="tv"] :focus-visible{
+  outline:5px solid #ffd60a!important;outline-offset:3px;
+  box-shadow:0 0 0 9px rgba(255,214,10,.35),0 0 34px rgba(255,214,10,.55)!important;
+  position:relative;z-index:30;
+}
+html[data-device="tv"] ::-webkit-scrollbar{width:14px;height:14px;}
+html[data-device="tv"] ::-webkit-scrollbar-thumb{background:#55555f;border-radius:8px;}
+
+/* --- Performance: weniger Animation auf Handy/TV + Reduced Motion --- */
+html[data-device="handy"] .spotlight,html[data-device="tv"] .spotlight,
+html[data-device="handy"] .zen-glow,html[data-device="tv"] .zen-glow,
+html[data-device="handy"] .breathe-circle,html[data-device="tv"] .breathe-circle{animation:none!important;}
+html[data-device="handy"] *,html[data-device="tv"] *{scroll-behavior:auto!important;}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;}
+}
