@@ -46,6 +46,7 @@ const KIT_LAYOUT: { piece: PieceId; left: number; top: number; w: number; h: num
 ];
 
 export default function App() {
+  const tabStripRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<'piano' | 'drums' | 'violin' | 'sax' | 'blech' | 'tongue' | 'guitar' | 'bass' | 'tubes' | 'trumpet' | 'flute' | 'harp' | 'xylo'>('trumpet');
   const [harpHead, setHarpHead] = useState({ title: 'Harfen-Freemode', sub: 'Goldene Harfe · C-Saiten rot, F-Saiten blau – zupfen oder Glissando ziehen, Notenblatt füllt sich live.' });
   const [harpClearNonce, setHarpClearNonce] = useState(0);
@@ -60,6 +61,11 @@ export default function App() {
   const [tubesLoaded] = useState<{ notes: TubeLiveNote[]; nonce: number }>({ notes: [], nonce: 0 });
   const [fluteHead, setFluteHead] = useState({ title: 'Querflöten-Freemode', sub: 'Silber Querflöte · C – greifen, anblasen, Notation füllt sich live.' });
   const [fluteClearNonce, setFluteClearNonce] = useState(0);
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    const tab = strip?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (strip && tab) strip.scrollLeft = tab.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2;
+  }, [view]);
   const [externalLoads, setExternalLoads] = useState<Record<string, { idx: number; nonce: number }>>({});
   const [instrument, setInstrument] = useState<Instrument>('Grand Piano');
   const [volume, setVolume] = useState(80);
@@ -3336,14 +3342,19 @@ export default function App() {
 
   /* ---------- Gespeicherte Aufnahmen (Records-API) ---------- */
   const api = useCallback(async (action: string, args: Record<string, unknown>) => {
-    const res = await fetch("actions", {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action, args }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.error) throw new Error(json.error || `Fehler ${res.status}`);
-    return json.data;
+    const KEY = 'musikstudio.recordings';
+    let records: SavedRec[] = [];
+    try { records = JSON.parse(localStorage.getItem(KEY) ?? '[]'); } catch { records = []; }
+    if (!Array.isArray(records)) records = [];
+    if (action === 'records.create') {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      records = [{ id, value: args.value as SavedRec['value'] }, ...records];
+      localStorage.setItem(KEY, JSON.stringify(records));
+    } else if (action === 'records.delete') {
+      records = records.filter((r) => r.id !== args.id);
+      localStorage.setItem(KEY, JSON.stringify(records));
+    }
+    return { records };
   }, []);
 
   const loadSaved = useCallback(async () => {
@@ -3351,7 +3362,7 @@ export default function App() {
       const data = await api("records.list", { collection: 'recordings' });
       setSaved((data?.records ?? []) as SavedRec[]);
     } catch {
-      setApiMsg('Gespeicherte Aufnahmen sind in der Vorschau noch nicht erreichbar.');
+      setApiMsg('Gespeicherte Aufnahmen konnten nicht geladen werden.');
     }
   }, [api]);
 
@@ -7488,10 +7499,7 @@ export default function App() {
 
         {/* ===== Modus-Umschalter ===== */}
         <div data-safe-area-sticky-top className="sticky top-[var(--safe-area-inset-top)] z-40 pt-2 pb-1 bg-[var(--bg)]/95 backdrop-blur" role="tablist" aria-label="Instrument wählen">
-          <p className="text-center font-black text-sm sm:text-lg text-[var(--amber)] pb-1.5" role="status">
-            {view === 'trumpet' ? '🎺 TROMPETE ist jetzt aktiv - 13 Instrumente' : '13 Instrumente – TROMPETE ist der Start-Modus'}
-          </p>
-          <div className="grid grid-cols-4 sm:grid-cols-7 rounded-2xl border border-[var(--line)] bg-black/50 p-1.5 gap-1 sm:gap-1.5 w-full">
+          <div ref={tabStripRef} className="tabstrip rounded-2xl border border-[var(--line)] bg-black/50 p-1.5 gap-1 sm:gap-1.5 w-full">
             <button role="tab" aria-selected={view === 'piano'}
               onClick={() => { setView('piano'); stopGroove(); setGrooveState('idle'); stopAllViolin(); setVPlayState('idle'); stopAllSax(); setSaxPlayState('idle'); setSaxBacking('aus'); stopBlech(); setBlechPlayState('idle'); setBlechBacking('aus'); }}
               className={`min-w-0 inline-flex items-center justify-center gap-1 sm:gap-2 px-0.5 sm:px-5 py-3 rounded-xl font-bold sm:tracking-[0.1em] text-[9px] sm:text-base transition active:scale-95 ${view === 'piano'
